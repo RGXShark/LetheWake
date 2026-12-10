@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>LetheWake.Storage.Sqlite</AssemblyName>
+    <RootNamespace>LetheWake.Storage.Sqlite</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.5" />
+    <ProjectReference Include="..\..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+  </ItemGroup>
+</Project>

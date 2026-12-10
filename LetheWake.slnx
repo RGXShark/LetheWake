@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LetheWake.Contracts/LetheWake.Contracts.csproj" />
+    <Project Path="src/LetheWake.Core/LetheWake.Core.csproj" />
+    <Project Path="src/LetheWake.Host.Cli/LetheWake.Host.Cli.csproj" />
+  </Folder>
+  <Folder Name="/src/Adapters/">
+    <Project Path="src/Adapters/LetheWake.Sink.Doris/LetheWake.Sink.Doris.csproj" />
+    <Project Path="src/Adapters/LetheWake.Sources.MySql/LetheWake.Sources.MySql.csproj" />
+    <Project Path="src/Adapters/LetheWake.Sources.Oracle/LetheWake.Sources.Oracle.csproj" />
+    <Project Path="src/Adapters/LetheWake.Storage.Sqlite/LetheWake.Storage.Sqlite.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LetheWake.Tests/LetheWake.Tests.csproj" />
+  </Folder>
+</Solution>

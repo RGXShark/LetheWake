@@ -1,0 +1,92 @@
+{
+  "ProjectName": "mes-doris-sync",
+  "Language": "zh-CN",
+  "StateDbPath": "lethewake.state.db",
+  "Sources": {
+    "mes_oracle": {
+      "Kind": "Oracle",
+      "ConnectionString": "User Id=mes_ro;Password=CHANGE_ME;Data Source=10.0.0.10:1521/ORCL;",
+      "FetchSizeBytes": 4194304,
+      "CommandTimeoutSeconds": 300
+    },
+    "wms_mysql": {
+      "Kind": "MySql",
+      "ConnectionString": "Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=CHANGE_ME;",
+      "CommandTimeoutSeconds": 300
+    }
+  },
+  "Doris": {
+    "FeHttpEndpoints": "http://10.0.0.30:8030",
+    "BeHttpEndpoints": "http://10.0.0.31:8040,http://10.0.0.32:8040",
+    "DirectToBe": false,
+    "QueryHost": "10.0.0.30",
+    "QueryPort": 9030,
+    "Database": "ods_mfg",
+    "Username": "root",
+    "Password": "CHANGE_ME",
+    "Compression": "Zstd",
+    "MaxRetries": 3,
+    "HttpTimeoutSeconds": 300
+  },
+  "Inspection": {
+    "HotWindowDays": 7,
+    "AutoHealOnMismatch": true,
+    "RefreshMvAfterHeal": true
+  },
+  "Tables": [
+    {
+      "Name": "mes_work_order",
+      "SourceName": "mes_oracle",
+      "SourceSchema": "MES",
+      "SourceTable": "WORK_ORDER",
+      "TargetTable": "ods_mes_work_order",
+      "Columns": [
+        "ORDER_ID",
+        "CREATE_TIME",
+        "UPDATE_TIME",
+        "PRODUCT_ID",
+        "LINE_ID",
+        "QTY",
+        "STATUS"
+      ],
+      "PrimaryKeys": ["ORDER_ID"],
+      "PartitionColumn": "CREATE_TIME",
+      "UpdateTimeColumn": "UPDATE_TIME",
+      "IncrementalStrategy": "UpdateTime",
+      "OracleMlogTable": "MLOG$_WORK_ORDER",
+      "PurgeOracleMlogAfterSync": false,
+      "ChecksumNumericColumn": "QTY",
+      "Parallelism": 8,
+      "BatchRowCount": 50000,
+      "MaxBatchBytes": 33554432,
+      "LookbackSeconds": 120,
+      "DownstreamMaterializedViews": [
+        "dws_mes_order_wide"
+      ]
+    },
+    {
+      "Name": "wms_inventory_log",
+      "SourceName": "wms_mysql",
+      "SourceTable": "inventory_log",
+      "TargetTable": "ods_wms_inventory_log",
+      "Columns": [
+        "id",
+        "create_time",
+        "update_time",
+        "warehouse_id",
+        "sku_code",
+        "delta_qty"
+      ],
+      "PrimaryKeys": ["id"],
+      "PartitionColumn": "create_time",
+      "UpdateTimeColumn": "update_time",
+      "IncrementalStrategy": "UpdateTime",
+      "ChecksumNumericColumn": "delta_qty",
+      "Parallelism": 4,
+      "BatchRowCount": 50000,
+      "MaxBatchBytes": 33554432,
+      "LookbackSeconds": 120,
+      "DownstreamMaterializedViews": []
+    }
+  ]
+}

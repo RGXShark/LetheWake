@@ -1,0 +1,155 @@
+namespace LetheWake.Contracts;
+
+public interface ISourceAdapter
+{
+    SourceKind Kind { get; }
+
+    Task TestConnectionAsync(SourceConnectionConfig connection, CancellationToken ct);
+
+    /// <summary>
+    /// Introspects column metadata, primary keys, and deterministic schema fingerprint without raw caller SQL.
+    /// </summary>
+    Task<TableSchema> DescribeTableAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        CancellationToken ct);
+
+    Task<IReadOnlyList<SplitSpec>> PlanFullSplitsAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        CancellationToken ct);
+
+    IAsyncEnumerable<RowRecord> ReadSplitAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        SplitSpec split,
+        CancellationToken ct);
+
+    IAsyncEnumerable<RowRecord> ReadIncrementalAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        SyncWatermark? watermark,
+        CancellationToken ct);
+
+    IAsyncEnumerable<RowRecord> ReadPartitionAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        DateOnly partitionDay,
+        CancellationToken ct);
+
+    Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        DateOnly fromDay,
+        DateOnly toDay,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Optional post-commit hook for sources that maintain explicit change queues (such as Oracle MLOG$_).
+    /// </summary>
+    Task AcknowledgeWatermarkAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        SyncWatermark watermark,
+        CancellationToken ct);
+}
+
+public interface IDorisSink
+{
+    Task TestConnectionAsync(DorisSinkConfig sink, CancellationToken ct);
+
+    Task<StreamLoadResult> WriteStreamLoadAsync(
+        DorisSinkConfig sink,
+        TableSyncConfig table,
+        ReadOnlyMemory<byte> payload,
+        string label,
+        CompressionKind compression,
+        string? temporaryPartitionName,
+        CancellationToken ct);
+
+    Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
+        DorisSinkConfig sink,
+        TableSyncConfig table,
+        DateOnly fromDay,
+        DateOnly toDay,
+        CancellationToken ct);
+
+    Task<string> CreateTemporaryPartitionAsync(
+        DorisSinkConfig sink,
+        TableSyncConfig table,
+        DateOnly partitionDay,
+        CancellationToken ct);
+
+    Task ReplacePartitionWithTemporaryAsync(
+        DorisSinkConfig sink,
+        TableSyncConfig table,
+        DateOnly partitionDay,
+        string temporaryPartitionName,
+        CancellationToken ct);
+
+    Task DropTemporaryPartitionIfExistsAsync(
+        DorisSinkConfig sink,
+        TableSyncConfig table,
+        string temporaryPartitionName,
+        CancellationToken ct);
+
+    Task RefreshMaterializedViewsAsync(
+        DorisSinkConfig sink,
+        IReadOnlyList<string> materializedViews,
+        CancellationToken ct);
+}
+
+public interface IStateStore
+{
+    Task InitializeAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Acquires a non-blocking exclusive lock for a single table. Returns null if another run holds the lock.
+    /// </summary>
+    ValueTask<IAsyncDisposable?> TryAcquireTableLockAsync(
+        string projectName,
+        string tableName,
+        CancellationToken ct);
+
+    Task<SyncWatermark?> GetWatermarkAsync(string projectName, string tableName, CancellationToken ct);
+
+    Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct);
+
+    Task SaveSyncReportAsync(SyncRunReport report, CancellationToken ct);
+
+    Task SaveInspectionReportAsync(InspectionReport report, CancellationToken ct);
+}
+
+/// <summary>
+/// Primary control-plane contract for standalone CLI/daemon execution or external host integration.
+/// </summary>
+public interface ISyncEngineService
+{
+    Task<TableSchema> DescribeTableAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        CancellationToken ct);
+
+    Task<PreviewReport> PreviewTableAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        int limit,
+        CancellationToken ct);
+
+    Task<SyncRunReport> RunTableSyncAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        SyncMode mode,
+        CancellationToken ct);
+
+    Task<InspectionReport> RunInspectionAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        bool? autoHealOverride,
+        CancellationToken ct);
+
+    Task RefreshMaterializedViewsAsync(
+        LetheWakeConfig config,
+        IReadOnlyList<string> materializedViews,
+        CancellationToken ct);
+}

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>LetheWake.Sink.Doris</AssemblyName>
+    <RootNamespace>LetheWake.Sink.Doris</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MySqlConnector" Version="2.6.2" />
+    <ProjectReference Include="..\..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\..\LetheWake.Core\LetheWake.Core.csproj" />
+  </ItemGroup>
+</Project>

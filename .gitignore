@@ -1,0 +1,15 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.db
+*.db-shm
+*.db-wal
+*.log
+configs/local.*.json
+TestResults/
+artifacts/
+.agents/handoff/
+*.lock

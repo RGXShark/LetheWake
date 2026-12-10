@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>LetheWake.Sources.Oracle</AssemblyName>
+    <RootNamespace>LetheWake.Sources.Oracle</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.9.1" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.5" />
+    <ProjectReference Include="..\..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\..\LetheWake.Core\LetheWake.Core.csproj" />
+  </ItemGroup>
+</Project>
