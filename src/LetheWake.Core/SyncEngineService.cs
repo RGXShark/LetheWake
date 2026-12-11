@@ -664,8 +664,8 @@ public sealed class SyncEngineService : ISyncEngineService
         var writerCount = Math.Max(1, writeParallelism);
         var maxReadParallel = Math.Max(1, Math.Min(table.Parallelism, splits.Count));
 
-        // Bounded raw-batch channel provides backpressure without per-row Channel synchronization overhead.
-        var batchChannel = Channel.CreateBounded<RawBatch>(new BoundedChannelOptions(Math.Max(writerCount * 2, maxReadParallel * 2))
+        // Bounded raw-batch channel provides tight backpressure without queuing excessive multi-MB raw buffers.
+        var batchChannel = Channel.CreateBounded<RawBatch>(new BoundedChannelOptions(Math.Max(2, writerCount))
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = writerCount == 1,
@@ -722,7 +722,7 @@ public sealed class SyncEngineService : ISyncEngineService
                     {
                         try
                         {
-                            var encoder = new DorisRowEncoder(initialCapacity: Math.Min(table.MaxBatchBytes, 1024 * 1024));
+                            using var encoder = new DorisRowEncoder(initialCapacity: Math.Min(table.MaxBatchBytes, 256 * 1024));
                             long localRows = 0;
                             int batchRows = 0;
                             DateTimeOffset? localMaxTime = null;
@@ -737,10 +737,18 @@ public sealed class SyncEngineService : ISyncEngineService
 
                                 var seq = Interlocked.Increment(ref batchSequence);
                                 var label = $"{labelPrefix}_{runToken}_b{seq:D5}";
-                                var rawCopy = encoder.DetachRawCopy();
+                                var rawBuffer = encoder.DetachPooledRaw();
                                 batchRows = 0;
 
-                                await batchChannel.Writer.WriteAsync(new RawBatch(label, rawCopy), token);
+                                try
+                                {
+                                    await batchChannel.Writer.WriteAsync(new RawBatch(label, rawBuffer), token);
+                                }
+                                catch
+                                {
+                                    rawBuffer.Dispose();
+                                    throw;
+                                }
                             }
 
                             await foreach (var row in readerFactory(split, token).WithCancellation(token))
@@ -796,19 +804,40 @@ public sealed class SyncEngineService : ISyncEngineService
             {
                 await foreach (var batch in batchChannel.Reader.ReadAllAsync(token))
                 {
-                    var compressed = DorisRowEncoder.Compress(batch.RawPayload, dorisConfig.Compression);
-                    var result = await _dorisSink.WriteStreamLoadAsync(
-                        dorisConfig,
-                        table,
-                        compressed,
-                        batch.Label,
-                        dorisConfig.Compression,
-                        temporaryPartitionName,
-                        token);
+                    PooledByteBuffer? compressed = null;
+                    try
+                    {
+                        ReadOnlyMemory<byte> payload;
+                        if (dorisConfig.Compression == CompressionKind.None)
+                        {
+                            payload = batch.RawPayload.Memory;
+                        }
+                        else
+                        {
+                            compressed = DorisRowEncoder.CompressPooled(batch.RawPayload.Span, dorisConfig.Compression);
+                            // Return the large raw batch buffer to ArrayPool immediately before waiting on network I/O.
+                            batch.RawPayload.Dispose();
+                            payload = compressed.Memory;
+                        }
 
-                    Interlocked.Increment(ref batchesSent);
-                    Interlocked.Add(ref bytesSent, compressed.Length);
-                    Interlocked.Add(ref rowsLoaded, result.LoadedRows);
+                        var result = await _dorisSink.WriteStreamLoadAsync(
+                            dorisConfig,
+                            table,
+                            payload,
+                            batch.Label,
+                            dorisConfig.Compression,
+                            temporaryPartitionName,
+                            token);
+
+                        Interlocked.Increment(ref batchesSent);
+                        Interlocked.Add(ref bytesSent, payload.Length);
+                        Interlocked.Add(ref rowsLoaded, result.LoadedRows);
+                    }
+                    finally
+                    {
+                        compressed?.Dispose();
+                        batch.RawPayload.Dispose();
+                    }
                 }
             }
             catch
@@ -818,7 +847,17 @@ public sealed class SyncEngineService : ISyncEngineService
             }
         }, token)).ToArray();
 
-        await Task.WhenAll([producerTask, .. writerTasks]);
+        try
+        {
+            await Task.WhenAll([producerTask, .. writerTasks]);
+        }
+        finally
+        {
+            while (batchChannel.Reader.TryRead(out var leftover))
+            {
+                leftover.RawPayload.Dispose();
+            }
+        }
 
         var observedWatermark = maxWatermarkTime.HasValue || maxWatermarkSeq.HasValue
             ? new SyncWatermark(maxWatermarkTime, maxWatermarkSeq, DateTimeOffset.UtcNow)
@@ -979,7 +1018,7 @@ public sealed class SyncEngineService : ISyncEngineService
         return new string(buf);
     }
 
-    private sealed record RawBatch(string Label, byte[] RawPayload);
+    private sealed record RawBatch(string Label, PooledByteBuffer RawPayload);
 
     private sealed record StreamStats(
         long RowsRead,

@@ -12,7 +12,7 @@ namespace LetheWake.Core;
 /// separators (0x01 column separator, 0x02 line delimiter) to avoid CSV quoting conflicts with
 /// commas and newlines commonly present in MES/OA text fields.
 /// </summary>
-public sealed class DorisRowEncoder
+public sealed class DorisRowEncoder : IDisposable
 {
     public const byte ColumnSeparator = 0x01;
     public const byte LineDelimiter = 0x02;
@@ -21,16 +21,28 @@ public sealed class DorisRowEncoder
     private static readonly byte[] s_trueToken = [(byte)'1'];
     private static readonly byte[] s_falseToken = [(byte)'0'];
 
-    private readonly ArrayBufferWriter<byte> _buffer;
+    private byte[]? _buffer;
+    private int _written;
+    private int _nextCapacity;
 
     public DorisRowEncoder(int initialCapacity = 64 * 1024)
     {
-        _buffer = new ArrayBufferWriter<byte>(initialCapacity);
+        _nextCapacity = Math.Max(256, initialCapacity);
     }
 
-    public int WrittenBytes => _buffer.WrittenCount;
+    public int WrittenBytes => _written;
 
-    public void Reset() => _buffer.Clear();
+    public void Reset() => _written = 0;
+
+    public void Dispose()
+    {
+        var arr = Interlocked.Exchange(ref _buffer, null);
+        _written = 0;
+        if (arr is not null)
+        {
+            ArrayPool<byte>.Shared.Return(arr);
+        }
+    }
 
     public void AppendRow(RowRecord row)
     {
@@ -52,12 +64,42 @@ public sealed class DorisRowEncoder
     }
 
     /// <summary>
+    /// Transfers ownership of the pooled UTF-8 batch buffer with zero copy and zero LOH allocation.
+    /// The caller must dispose the returned <see cref="PooledByteBuffer"/> once consumed.
+    /// </summary>
+    public PooledByteBuffer DetachPooledRaw()
+    {
+        var arr = _buffer;
+        var len = _written;
+        _written = 0;
+
+        if (arr is null || len == 0)
+        {
+            return PooledByteBuffer.Empty;
+        }
+
+        _buffer = null;
+        if (len > _nextCapacity)
+        {
+            _nextCapacity = len;
+        }
+
+        return new PooledByteBuffer(arr, len);
+    }
+
+    /// <summary>
     /// Copies out the uncompressed encoded bytes so downstream worker threads can compress in parallel.
     /// </summary>
     public byte[] DetachRawCopy()
     {
-        var copy = _buffer.WrittenSpan.ToArray();
-        _buffer.Clear();
+        if (_buffer is null || _written == 0)
+        {
+            _written = 0;
+            return [];
+        }
+
+        var copy = _buffer.AsSpan(0, _written).ToArray();
+        _written = 0;
         return copy;
     }
 
@@ -66,21 +108,34 @@ public sealed class DorisRowEncoder
     /// </summary>
     public byte[] BuildPayload(CompressionKind compression)
     {
-        return Compress(_buffer.WrittenSpan, compression);
+        if (_buffer is null || _written == 0)
+        {
+            return [];
+        }
+
+        return Compress(_buffer.AsSpan(0, _written), compression);
     }
 
     /// <summary>
-    /// Stateless compression entry point safe to execute concurrently across multiple writer workers.
-    /// Uses CompressionLevel.Fastest to maximize high-throughput streaming speed while retaining strong compression.
+    /// Stateless pooled compression entry point safe to execute concurrently across multiple writer workers.
+    /// Avoids LOH allocations by streaming compressed bytes into an <see cref="ArrayPool{T}"/>-backed buffer.
     /// </summary>
-    public static byte[] Compress(ReadOnlySpan<byte> raw, CompressionKind compression)
+    public static PooledByteBuffer CompressPooled(ReadOnlySpan<byte> raw, CompressionKind compression)
     {
-        if (compression == CompressionKind.None || raw.IsEmpty)
+        if (raw.IsEmpty)
         {
-            return raw.ToArray();
+            return PooledByteBuffer.Empty;
         }
 
-        using var output = new MemoryStream(Math.Max(256, raw.Length / 4));
+        if (compression == CompressionKind.None)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(raw.Length);
+            raw.CopyTo(rented);
+            return new PooledByteBuffer(rented, raw.Length);
+        }
+
+        var estimatedCapacity = Math.Clamp(raw.Length / 6, 4096, 8 * 1024 * 1024);
+        using var output = new PooledBufferStream(estimatedCapacity);
         switch (compression)
         {
             case CompressionKind.Zstd:
@@ -101,7 +156,22 @@ public sealed class DorisRowEncoder
                 throw new ArgumentOutOfRangeException(nameof(compression), compression, "Unsupported compression kind.");
         }
 
-        return output.ToArray();
+        return output.DetachBuffer();
+    }
+
+    /// <summary>
+    /// Stateless compression entry point safe to execute concurrently across multiple writer workers.
+    /// Uses CompressionLevel.Fastest to maximize high-throughput streaming speed while retaining strong compression.
+    /// </summary>
+    public static byte[] Compress(ReadOnlySpan<byte> raw, CompressionKind compression)
+    {
+        if (compression == CompressionKind.None || raw.IsEmpty)
+        {
+            return raw.ToArray();
+        }
+
+        using var pooled = CompressPooled(raw, compression);
+        return pooled.Span.ToArray();
     }
 
     private void WriteValue(object? value)
@@ -179,7 +249,7 @@ public sealed class DorisRowEncoder
     /// </summary>
     private void WriteDateTimeUtf8(DateTime dt)
     {
-        var span = _buffer.GetSpan(26);
+        var span = GetSpan(26);
         WriteFourDigits(span, 0, dt.Year);
         span[4] = (byte)'-';
         WriteTwoDigits(span, 5, dt.Month);
@@ -195,7 +265,7 @@ public sealed class DorisRowEncoder
 
         var microseconds = (int)((dt.Ticks % TimeSpan.TicksPerSecond) / 10);
         WriteSixDigits(span, 20, microseconds);
-        _buffer.Advance(26);
+        Advance(26);
     }
 
     /// <summary>
@@ -203,13 +273,13 @@ public sealed class DorisRowEncoder
     /// </summary>
     private void WriteDateOnlyUtf8(DateOnly date)
     {
-        var span = _buffer.GetSpan(10);
+        var span = GetSpan(10);
         WriteFourDigits(span, 0, date.Year);
         span[4] = (byte)'-';
         WriteTwoDigits(span, 5, date.Month);
         span[7] = (byte)'-';
         WriteTwoDigits(span, 8, date.Day);
-        _buffer.Advance(10);
+        Advance(10);
     }
 
     private static void WriteTwoDigits(Span<byte> span, int offset, int value)
@@ -244,7 +314,7 @@ public sealed class DorisRowEncoder
         }
 
         var maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        var span = _buffer.GetSpan(maxBytes);
+        var span = GetSpan(maxBytes);
         var written = Encoding.UTF8.GetBytes(text.AsSpan(), span);
 
         // Guard against embedded control characters breaking Doris Stream Load framing
@@ -256,115 +326,144 @@ public sealed class DorisRowEncoder
             }
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteUtf8String(string asciiText)
     {
-        var span = _buffer.GetSpan(asciiText.Length);
+        var span = GetSpan(asciiText.Length);
         var written = Encoding.UTF8.GetBytes(asciiText.AsSpan(), span);
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(int value)
     {
-        var span = _buffer.GetSpan(16);
+        var span = GetSpan(16);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Int32 into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(long value)
     {
-        var span = _buffer.GetSpan(24);
+        var span = GetSpan(24);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Int64 into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(short value)
     {
-        var span = _buffer.GetSpan(8);
+        var span = GetSpan(8);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Int16 into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(byte value)
     {
-        var span = _buffer.GetSpan(4);
+        var span = GetSpan(4);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Byte into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(decimal value)
     {
-        var span = _buffer.GetSpan(40);
+        var span = GetSpan(40);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Decimal into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(double value)
     {
-        var span = _buffer.GetSpan(32);
+        var span = GetSpan(32);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Double into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(float value)
     {
-        var span = _buffer.GetSpan(24);
+        var span = GetSpan(24);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Single into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteFormatted(Guid value)
     {
-        var span = _buffer.GetSpan(40);
+        var span = GetSpan(40);
         if (!Utf8Formatter.TryFormat(value, span, out var written))
         {
             throw new InvalidOperationException("Failed to format Guid into UTF-8 buffer.");
         }
 
-        _buffer.Advance(written);
+        Advance(written);
     }
 
     private void WriteByte(byte b)
     {
-        var span = _buffer.GetSpan(1);
+        var span = GetSpan(1);
         span[0] = b;
-        _buffer.Advance(1);
+        Advance(1);
     }
 
     private void WriteBytes(ReadOnlySpan<byte> bytes)
     {
-        var span = _buffer.GetSpan(bytes.Length);
+        var span = GetSpan(bytes.Length);
         bytes.CopyTo(span);
-        _buffer.Advance(bytes.Length);
+        Advance(bytes.Length);
     }
+
+    private Span<byte> GetSpan(int sizeHint)
+    {
+        var required = _written + Math.Max(1, sizeHint);
+        var buf = _buffer;
+        if (buf is null)
+        {
+            buf = ArrayPool<byte>.Shared.Rent(Math.Max(_nextCapacity, required));
+            _buffer = buf;
+        }
+        else if (required > buf.Length)
+        {
+            var nextSize = (int)Math.Min(Array.MaxLength, Math.Max((long)buf.Length * 2, required));
+            if (nextSize < required)
+            {
+                throw new InvalidOperationException($"Encoded batch size {required} exceeds maximum array length.");
+            }
+
+            var resized = ArrayPool<byte>.Shared.Rent(nextSize);
+            buf.AsSpan(0, _written).CopyTo(resized);
+            ArrayPool<byte>.Shared.Return(buf);
+            _buffer = resized;
+            buf = resized;
+        }
+
+        return buf.AsSpan(_written);
+    }
+
+    private void Advance(int count) => _written += count;
 }

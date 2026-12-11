@@ -67,4 +67,49 @@ public sealed class DorisRowEncoderTests
 
         Assert.Equal(raw, output.ToArray());
     }
+
+    [Theory]
+    [InlineData(CompressionKind.None)]
+    [InlineData(CompressionKind.Zstd)]
+    [InlineData(CompressionKind.Gzip)]
+    public void DetachPooledRaw_And_CompressPooled_RoundTripAndDisposeSafely(CompressionKind compression)
+    {
+        using var encoder = new DorisRowEncoder(initialCapacity: 512);
+        for (var i = 0; i < 300; i++)
+        {
+            encoder.AppendRow(new RowRecord([i, $"WO-{i:D6}\t备注", 12.345m]));
+        }
+
+        var expectedRaw = encoder.BuildPayload(CompressionKind.None);
+
+        using var detached = encoder.DetachPooledRaw();
+        Assert.Equal(0, encoder.WrittenBytes);
+        Assert.Equal(expectedRaw, detached.Span.ToArray());
+
+        using var compressed = DorisRowEncoder.CompressPooled(detached.Span, compression);
+        if (compression == CompressionKind.None)
+        {
+            Assert.Equal(expectedRaw, compressed.Span.ToArray());
+        }
+        else
+        {
+            using var input = new MemoryStream(compressed.Memory.ToArray());
+            using var output = new MemoryStream();
+            using Stream decompressor = compression == CompressionKind.Zstd
+                ? new ZstandardStream(input, CompressionMode.Decompress)
+                : new GZipStream(input, CompressionMode.Decompress);
+            decompressor.CopyTo(output);
+            Assert.Equal(expectedRaw, output.ToArray());
+        }
+
+        // Verify encoder can lazily rent a fresh buffer for the next batch after detach
+        encoder.AppendRow(new RowRecord([999, "NEXT", 1m]));
+        using var nextBatch = encoder.DetachPooledRaw();
+        Assert.Equal("999\u0001NEXT\u00011\u00010\u0002", Encoding.UTF8.GetString(nextBatch.Span));
+
+        // Dispose is idempotent and accessing Memory after Dispose throws ObjectDisposedException
+        nextBatch.Dispose();
+        nextBatch.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => _ = nextBatch.Memory);
+    }
 }
