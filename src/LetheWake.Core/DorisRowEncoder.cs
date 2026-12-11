@@ -8,7 +8,7 @@ using LetheWake.Contracts;
 namespace LetheWake.Core;
 
 /// <summary>
-/// Encodes tabular rows into Doris Stream Load delimited UTF-8 payloads using control-character
+/// Low-allocation encoder for Apache Doris Stream Load delimited UTF-8 payloads using control-character
 /// separators (0x01 column separator, 0x02 line delimiter) to avoid CSV quoting conflicts with
 /// commas and newlines commonly present in MES/OA text fields.
 /// </summary>
@@ -52,21 +52,39 @@ public sealed class DorisRowEncoder
     }
 
     /// <summary>
+    /// Copies out the uncompressed encoded bytes so downstream worker threads can compress in parallel.
+    /// </summary>
+    public byte[] DetachRawCopy()
+    {
+        var copy = _buffer.WrittenSpan.ToArray();
+        _buffer.Clear();
+        return copy;
+    }
+
+    /// <summary>
     /// Materializes the current encoded buffer with optional native compression (including .NET 11 Zstandard).
     /// </summary>
     public byte[] BuildPayload(CompressionKind compression)
     {
-        var raw = _buffer.WrittenSpan;
+        return Compress(_buffer.WrittenSpan, compression);
+    }
+
+    /// <summary>
+    /// Stateless compression entry point safe to execute concurrently across multiple writer workers.
+    /// Uses CompressionLevel.Fastest to maximize high-throughput streaming speed while retaining strong compression.
+    /// </summary>
+    public static byte[] Compress(ReadOnlySpan<byte> raw, CompressionKind compression)
+    {
         if (compression == CompressionKind.None || raw.IsEmpty)
         {
             return raw.ToArray();
         }
 
-        using var output = new MemoryStream(raw.Length / 2);
+        using var output = new MemoryStream(Math.Max(256, raw.Length / 4));
         switch (compression)
         {
             case CompressionKind.Zstd:
-                using (var zstd = new ZstandardStream(output, CompressionMode.Compress, leaveOpen: true))
+                using (var zstd = new ZstandardStream(output, CompressionLevel.Fastest, leaveOpen: true))
                 {
                     zstd.Write(raw);
                 }
@@ -131,15 +149,15 @@ public sealed class DorisRowEncoder
                 return;
 
             case DateTime dt:
-                WriteUtf8String(dt.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture));
+                WriteDateTimeUtf8(dt);
                 return;
 
             case DateTimeOffset dto:
-                WriteUtf8String(dto.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture));
+                WriteDateTimeUtf8(dto.DateTime);
                 return;
 
             case DateOnly date:
-                WriteUtf8String(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                WriteDateOnlyUtf8(date);
                 return;
 
             case Guid guid:
@@ -154,6 +172,68 @@ public sealed class DorisRowEncoder
                 WriteSanitizedUtf8(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty);
                 return;
         }
+    }
+
+    /// <summary>
+    /// Writes yyyy-MM-dd HH:mm:ss.ffffff directly into the UTF-8 buffer with zero string allocation.
+    /// </summary>
+    private void WriteDateTimeUtf8(DateTime dt)
+    {
+        var span = _buffer.GetSpan(26);
+        WriteFourDigits(span, 0, dt.Year);
+        span[4] = (byte)'-';
+        WriteTwoDigits(span, 5, dt.Month);
+        span[7] = (byte)'-';
+        WriteTwoDigits(span, 8, dt.Day);
+        span[10] = (byte)' ';
+        WriteTwoDigits(span, 11, dt.Hour);
+        span[13] = (byte)':';
+        WriteTwoDigits(span, 14, dt.Minute);
+        span[16] = (byte)':';
+        WriteTwoDigits(span, 17, dt.Second);
+        span[19] = (byte)'.';
+
+        var microseconds = (int)((dt.Ticks % TimeSpan.TicksPerSecond) / 10);
+        WriteSixDigits(span, 20, microseconds);
+        _buffer.Advance(26);
+    }
+
+    /// <summary>
+    /// Writes yyyy-MM-dd directly into the UTF-8 buffer with zero string allocation.
+    /// </summary>
+    private void WriteDateOnlyUtf8(DateOnly date)
+    {
+        var span = _buffer.GetSpan(10);
+        WriteFourDigits(span, 0, date.Year);
+        span[4] = (byte)'-';
+        WriteTwoDigits(span, 5, date.Month);
+        span[7] = (byte)'-';
+        WriteTwoDigits(span, 8, date.Day);
+        _buffer.Advance(10);
+    }
+
+    private static void WriteTwoDigits(Span<byte> span, int offset, int value)
+    {
+        span[offset] = (byte)('0' + (value / 10));
+        span[offset + 1] = (byte)('0' + (value % 10));
+    }
+
+    private static void WriteFourDigits(Span<byte> span, int offset, int value)
+    {
+        span[offset] = (byte)('0' + ((value / 1000) % 10));
+        span[offset + 1] = (byte)('0' + ((value / 100) % 10));
+        span[offset + 2] = (byte)('0' + ((value / 10) % 10));
+        span[offset + 3] = (byte)('0' + (value % 10));
+    }
+
+    private static void WriteSixDigits(Span<byte> span, int offset, int value)
+    {
+        span[offset] = (byte)('0' + ((value / 100_000) % 10));
+        span[offset + 1] = (byte)('0' + ((value / 10_000) % 10));
+        span[offset + 2] = (byte)('0' + ((value / 1_000) % 10));
+        span[offset + 3] = (byte)('0' + ((value / 100) % 10));
+        span[offset + 4] = (byte)('0' + ((value / 10) % 10));
+        span[offset + 5] = (byte)('0' + (value % 10));
     }
 
     private void WriteSanitizedUtf8(string text)

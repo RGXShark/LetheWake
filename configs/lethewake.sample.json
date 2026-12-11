@@ -6,12 +6,14 @@
     "mes_oracle": {
       "Kind": "Oracle",
       "ConnectionString": "User Id=mes_ro;Password=CHANGE_ME;Data Source=10.0.0.10:1521/ORCL;",
+      "ConnectionStringEnv": null,
       "FetchSizeBytes": 4194304,
       "CommandTimeoutSeconds": 300
     },
     "wms_mysql": {
       "Kind": "MySql",
       "ConnectionString": "Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=CHANGE_ME;",
+      "ConnectionStringEnv": null,
       "CommandTimeoutSeconds": 300
     }
   },
@@ -23,7 +25,9 @@
     "QueryPort": 9030,
     "Database": "ods_mfg",
     "Username": "root",
+    "UsernameEnv": null,
     "Password": "CHANGE_ME",
+    "PasswordEnv": null,
     "Compression": "Zstd",
     "MaxRetries": 3,
     "HttpTimeoutSeconds": 300
@@ -32,6 +36,18 @@
     "HotWindowDays": 7,
     "AutoHealOnMismatch": true,
     "RefreshMvAfterHeal": true
+  },
+  "Alerts": {
+    "Channel": "None",
+    "WebhookUrl": null,
+    "WebhookUrlEnv": "LETHEWAKE_ALERT_WEBHOOK",
+    "NotifyOnSyncFailure": true,
+    "NotifyOnInspectionMismatch": true
+  },
+  "Logging": {
+    "LogDirectory": "logs",
+    "MaxFileBytes": 10485760,
+    "RetainedFiles": 10
   },
   "Tables": [
     {
@@ -55,8 +71,11 @@
       "IncrementalStrategy": "UpdateTime",
       "OracleMlogTable": "MLOG$_WORK_ORDER",
       "PurgeOracleMlogAfterSync": false,
+      "MlogMaxBatchRows": 200000,
       "ChecksumNumericColumn": "QTY",
+      "ChecksumColumns": ["ORDER_ID", "STATUS"],
       "Parallelism": 8,
+      "WriteParallelism": 4,
       "BatchRowCount": 50000,
       "MaxBatchBytes": 33554432,
       "LookbackSeconds": 120,
@@ -82,7 +101,9 @@
       "UpdateTimeColumn": "update_time",
       "IncrementalStrategy": "UpdateTime",
       "ChecksumNumericColumn": "delta_qty",
+      "ChecksumColumns": ["id", "sku_code"],
       "Parallelism": 4,
+      "WriteParallelism": 2,
       "BatchRowCount": 50000,
       "MaxBatchBytes": 33554432,
       "LookbackSeconds": 120,

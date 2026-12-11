@@ -26,6 +26,15 @@ public enum CompressionKind
     Zstd
 }
 
+public enum AlertChannelKind
+{
+    None,
+    GenericWebhook,
+    WeCom,
+    DingTalk,
+    Feishu
+}
+
 public enum RowOperation : byte
 {
     Upsert = 0,
@@ -98,7 +107,8 @@ public sealed record OracleMlogSinceSplit(
     string SplitId,
     string MlogTableName,
     IReadOnlyList<string> PrimaryKeys,
-    long LastSequenceExclusive) : SplitSpec(SplitId);
+    long LastSequenceExclusive,
+    int? MaxRows = null) : SplitSpec(SplitId);
 
 public sealed record PreviewLimitSplit(
     string SplitId,
@@ -116,12 +126,18 @@ public sealed record LetheWakeConfig
     public DorisSinkConfig Doris { get; init; } = new();
     public List<TableSyncConfig> Tables { get; init; } = [];
     public InspectionConfig Inspection { get; init; } = new();
+    public AlertConfig Alerts { get; init; } = new();
+    public LoggingConfig Logging { get; init; } = new();
 }
 
 public sealed record SourceConnectionConfig
 {
     public SourceKind Kind { get; init; } = SourceKind.Oracle;
     public string ConnectionString { get; init; } = string.Empty;
+    /// <summary>
+    /// Optional environment variable name supplying the connection string (preferred over plaintext ConnectionString).
+    /// </summary>
+    public string? ConnectionStringEnv { get; init; }
     public int FetchSizeBytes { get; init; } = 4 * 1024 * 1024;
     public int CommandTimeoutSeconds { get; init; } = 300;
 }
@@ -135,7 +151,9 @@ public sealed record DorisSinkConfig
     public int QueryPort { get; init; } = 9030;
     public string Database { get; init; } = string.Empty;
     public string Username { get; init; } = "root";
+    public string? UsernameEnv { get; init; }
     public string Password { get; init; } = string.Empty;
+    public string? PasswordEnv { get; init; }
     public CompressionKind Compression { get; init; } = CompressionKind.Zstd;
     public int MaxRetries { get; init; } = 3;
     public int HttpTimeoutSeconds { get; init; } = 300;
@@ -162,8 +180,20 @@ public sealed record TableSyncConfig
     public IncrementalStrategy IncrementalStrategy { get; init; } = IncrementalStrategy.UpdateTime;
     public string? OracleMlogTable { get; init; }
     public bool PurgeOracleMlogAfterSync { get; init; }
+    /// <summary>
+    /// Optional upper bound on rows fetched per Oracle MLOG$_ incremental cycle to bound memory/undo usage.
+    /// </summary>
+    public int? MlogMaxBatchRows { get; init; } = 200_000;
     public string? ChecksumNumericColumn { get; init; }
+    /// <summary>
+    /// Optional multi-column list for cross-database MD5-32bit commutative hash checksums (ideal for tables without numeric columns).
+    /// </summary>
+    public List<string> ChecksumColumns { get; init; } = [];
     public int Parallelism { get; init; } = 4;
+    /// <summary>
+    /// Concurrent Doris Stream Load HTTP PUT writers for Full/PartitionRebuild loads (Incremental MLOG always uses 1 to preserve order).
+    /// </summary>
+    public int WriteParallelism { get; init; } = 2;
     public int BatchRowCount { get; init; } = 50_000;
     public int MaxBatchBytes { get; init; } = 32 * 1024 * 1024;
     public int LookbackSeconds { get; init; } = 120;
@@ -177,6 +207,22 @@ public sealed record InspectionConfig
     public bool RefreshMvAfterHeal { get; init; } = true;
 }
 
+public sealed record AlertConfig
+{
+    public AlertChannelKind Channel { get; init; } = AlertChannelKind.None;
+    public string? WebhookUrl { get; init; }
+    public string? WebhookUrlEnv { get; init; }
+    public bool NotifyOnSyncFailure { get; init; } = true;
+    public bool NotifyOnInspectionMismatch { get; init; } = true;
+}
+
+public sealed record LoggingConfig
+{
+    public string? LogDirectory { get; init; }
+    public long MaxFileBytes { get; init; } = 10 * 1024 * 1024;
+    public int RetainedFiles { get; init; } = 10;
+}
+
 public sealed record RowRecord(
     object?[] Values,
     RowOperation Operation = RowOperation.Upsert,
@@ -188,6 +234,11 @@ public sealed record SyncWatermark(
     long? LastSequence,
     DateTimeOffset UpdatedAtUtc,
     string? SchemaFingerprint = null);
+
+public sealed record StoredWatermarkEntry(
+    string ProjectName,
+    string TableName,
+    SyncWatermark Watermark);
 
 public sealed record PreviewRow(
     long RowNumber,
@@ -211,7 +262,8 @@ public sealed record StreamLoadResult(
 public sealed record PartitionFingerprint(
     DateOnly PartitionDay,
     long RowCount,
-    decimal? NumericChecksum);
+    decimal? NumericChecksum,
+    long? HashChecksum = null);
 
 public sealed record PartitionDiff(
     DateOnly PartitionDay,
@@ -219,7 +271,9 @@ public sealed record PartitionDiff(
     long TargetRowCount,
     decimal? SourceChecksum,
     decimal? TargetChecksum,
-    string Reason);
+    string Reason,
+    long? SourceHashChecksum = null,
+    long? TargetHashChecksum = null);
 
 public sealed record SyncRunReport(
     string TableName,
@@ -242,3 +296,10 @@ public sealed record InspectionReport(
     IReadOnlyList<DateOnly> HealedPartitions,
     bool Succeeded,
     string? ErrorMessage = null);
+
+public sealed record AlertNotification(
+    string Severity,
+    string Code,
+    string Title,
+    string Body,
+    DateTimeOffset OccurredAtUtc);

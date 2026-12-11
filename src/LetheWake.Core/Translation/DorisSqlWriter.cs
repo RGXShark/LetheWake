@@ -25,9 +25,10 @@ public static class DorisSqlWriter
         var checksumExpr = string.IsNullOrWhiteSpace(table.ChecksumNumericColumn)
             ? "NULL"
             : $"CAST(SUM({NameGuard.QuoteBacktick(table.ChecksumNumericColumn, "checksum column")}) AS DECIMAL(38,6))";
+        var hashExpr = BuildMd5HashSumExpr(table.ChecksumColumns);
 
         var sql = $"""
-            SELECT DATE({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum
+            SELECT DATE({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum, {hashExpr} AS hash_sum
             FROM {qualifiedTable}
             WHERE {partCol} >= @fromTs AND {partCol} < @toTs
             GROUP BY DATE({partCol})
@@ -40,6 +41,18 @@ public static class DorisSqlWriter
                 new SqlParam("@fromTs", fromDay.ToDateTime(TimeOnly.MinValue)),
                 new SqlParam("@toTs", toDay.AddDays(1).ToDateTime(TimeOnly.MinValue))
             ]);
+    }
+
+    private static string BuildMd5HashSumExpr(IReadOnlyList<string> columns)
+    {
+        if (columns.Count == 0)
+        {
+            return "NULL";
+        }
+
+        var parts = columns.Select(c => $"IFNULL(CAST({NameGuard.QuoteBacktick(c, "checksum column")} AS STRING), '')");
+        var concat = $"CONCAT_WS('|', {string.Join(", ", parts)})";
+        return $"SUM(CAST(CONV(SUBSTR(MD5({concat}), 1, 8), 16, 10) AS BIGINT))";
     }
 
     public static SqlStatement WriteAddTemporaryPartition(

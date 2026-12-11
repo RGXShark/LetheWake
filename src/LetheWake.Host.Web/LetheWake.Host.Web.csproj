@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <AssemblyName>lethewake-web</AssemblyName>
+    <RootNamespace>LetheWake.Host.Web</RootNamespace>
+    <PublishReadyToRun>true</PublishReadyToRun>
+
+    <LetheWakeTargets Condition="'$(LetheWakeTargets)' == ''">all</LetheWakeTargets>
+    <_NormalizedTargets>,$(LetheWakeTargets.ToLowerInvariant().Replace(';', ',').Replace('+', ',').Replace(' ', '')),</_NormalizedTargets>
+    <_IsAllTargets Condition="$(_NormalizedTargets.Contains(',all,'))">true</_IsAllTargets>
+
+    <EnableOracleSource Condition="'$(EnableOracleSource)' == '' and ('$(_IsAllTargets)' == 'true' or $(_NormalizedTargets.Contains(',oracle,')))">true</EnableOracleSource>
+    <EnableMySqlSource Condition="'$(EnableMySqlSource)' == '' and ('$(_IsAllTargets)' == 'true' or $(_NormalizedTargets.Contains(',mysql,')))">true</EnableMySqlSource>
+    <EnableDorisSink Condition="'$(EnableDorisSink)' == ''">true</EnableDorisSink>
+    <EnableSqliteStorage Condition="'$(EnableSqliteStorage)' == ''">true</EnableSqliteStorage>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(EnableOracleSource)' == 'true'">
+    <DefineConstants>$(DefineConstants);LETHEWAKE_SOURCE_ORACLE</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(EnableMySqlSource)' == 'true'">
+    <DefineConstants>$(DefineConstants);LETHEWAKE_SOURCE_MYSQL</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(EnableDorisSink)' == 'true'">
+    <DefineConstants>$(DefineConstants);LETHEWAKE_SINK_DORIS</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(EnableSqliteStorage)' == 'true'">
+    <DefineConstants>$(DefineConstants);LETHEWAKE_STORAGE_SQLITE</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\LetheWake.Core\LetheWake.Core.csproj" />
+    <ProjectReference Include="..\Adapters\LetheWake.Sources.Oracle\LetheWake.Sources.Oracle.csproj" Condition="'$(EnableOracleSource)' == 'true'" />
+    <ProjectReference Include="..\Adapters\LetheWake.Sources.MySql\LetheWake.Sources.MySql.csproj" Condition="'$(EnableMySqlSource)' == 'true'" />
+    <ProjectReference Include="..\Adapters\LetheWake.Sink.Doris\LetheWake.Sink.Doris.csproj" Condition="'$(EnableDorisSink)' == 'true'" />
+    <ProjectReference Include="..\Adapters\LetheWake.Storage.Sqlite\LetheWake.Storage.Sqlite.csproj" Condition="'$(EnableSqliteStorage)' == 'true'" />
+  </ItemGroup>
+</Project>

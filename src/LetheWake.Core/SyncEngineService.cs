@@ -1,6 +1,7 @@
 using System.Text;
 using System.Threading.Channels;
 using LetheWake.Contracts;
+using LetheWake.Core.Localization;
 
 namespace LetheWake.Core;
 
@@ -9,15 +10,18 @@ public sealed class SyncEngineService : ISyncEngineService
     private readonly IReadOnlyDictionary<SourceKind, ISourceAdapter> _sources;
     private readonly IDorisSink _dorisSink;
     private readonly IStateStore _stateStore;
+    private readonly IAlertNotifier? _alertNotifier;
 
     public SyncEngineService(
         IEnumerable<ISourceAdapter> sources,
         IDorisSink dorisSink,
-        IStateStore stateStore)
+        IStateStore stateStore,
+        IAlertNotifier? alertNotifier = null)
     {
         _sources = sources.ToDictionary(s => s.Kind);
         _dorisSink = dorisSink;
         _stateStore = stateStore;
+        _alertNotifier = alertNotifier;
     }
 
     public Task<TableSchema> DescribeTableAsync(
@@ -112,6 +116,8 @@ public sealed class SyncEngineService : ISyncEngineService
             if (mode == SyncMode.Full)
             {
                 var splits = await adapter.PlanFullSplitsAsync(sourceConfig, resolvedTable, ct);
+                var writeParallelism = Math.Max(1, resolvedTable.WriteParallelism);
+
                 var result = await StreamSplitsToDorisAsync(
                     config.Doris,
                     resolvedTable,
@@ -119,6 +125,7 @@ public sealed class SyncEngineService : ISyncEngineService
                     (split, token) => adapter.ReadSplitAsync(sourceConfig, resolvedTable, split, token),
                     runToken,
                     temporaryPartitionName: null,
+                    writeParallelism,
                     ct);
 
                 rowsRead = result.RowsRead;
@@ -130,6 +137,10 @@ public sealed class SyncEngineService : ISyncEngineService
             else if (mode == SyncMode.Incremental)
             {
                 SplitSpec singleSplit = new FullScanSplit("incremental");
+                // Keep MLOG incremental single-writer to preserve strict sequence order of deletes/upserts.
+                var writeParallelism = resolvedTable.IncrementalStrategy == IncrementalStrategy.OracleMlog
+                    ? 1
+                    : Math.Max(1, resolvedTable.WriteParallelism);
 
                 var result = await StreamSplitsToDorisAsync(
                     config.Doris,
@@ -138,6 +149,7 @@ public sealed class SyncEngineService : ISyncEngineService
                     (_, token) => adapter.ReadIncrementalAsync(sourceConfig, resolvedTable, currentWatermark, token),
                     runToken,
                     temporaryPartitionName: null,
+                    writeParallelism,
                     ct);
 
                 rowsRead = result.RowsRead;
@@ -150,7 +162,7 @@ public sealed class SyncEngineService : ISyncEngineService
             }
             else
             {
-                throw new ArgumentOutOfRangeException(nameof(mode), mode, "Use RunInspectionAsync for partition rebuilds.");
+                throw new ArgumentOutOfRangeException(nameof(mode), mode, "Use RebuildPartitionAsync for partition rebuilds.");
             }
 
             if (nextWatermark is not null)
@@ -196,6 +208,83 @@ public sealed class SyncEngineService : ISyncEngineService
                 ErrorMessage: ex.Message);
 
             await _stateStore.SaveSyncReportAsync(report, ct);
+            await TryNotifySyncFailureAsync(config, report, ct);
+            return report;
+        }
+    }
+
+    public async Task<SyncRunReport> RebuildPartitionAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        DateOnly partitionDay,
+        CancellationToken ct)
+    {
+        var startedAt = DateTimeOffset.UtcNow;
+        var sourceConfig = ResolveSourceConfig(config, table);
+        var adapter = ResolveAdapter(sourceConfig.Kind);
+
+        await _stateStore.InitializeAsync(ct);
+
+        await using var tableLock = await _stateStore.TryAcquireTableLockAsync(config.ProjectName, table.Name, ct);
+        if (tableLock is null)
+        {
+            return new SyncRunReport(
+                table.Name,
+                SyncMode.PartitionRebuild,
+                startedAt,
+                DateTimeOffset.UtcNow,
+                0,
+                0,
+                0,
+                0,
+                Succeeded: false,
+                ErrorMessage: $"target_busy: another LetheWake run is currently active for table '{table.Name}'.");
+        }
+
+        try
+        {
+            var currentWatermark = await _stateStore.GetWatermarkAsync(config.ProjectName, table.Name, ct);
+            var (resolvedTable, _) = await ResolveAndVerifySchemaAsync(
+                adapter, sourceConfig, table, currentWatermark?.SchemaFingerprint, ct);
+
+            var stats = await RebuildSinglePartitionAtomicallyAsync(
+                config, resolvedTable, sourceConfig, adapter, partitionDay, ct);
+
+            if (resolvedTable.DownstreamMaterializedViews.Count > 0)
+            {
+                await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, resolvedTable.DownstreamMaterializedViews, ct);
+            }
+
+            var report = new SyncRunReport(
+                resolvedTable.Name,
+                SyncMode.PartitionRebuild,
+                startedAt,
+                DateTimeOffset.UtcNow,
+                stats.RowsRead,
+                stats.RowsLoaded,
+                stats.BatchesSent,
+                stats.BytesSent,
+                Succeeded: true);
+
+            await _stateStore.SaveSyncReportAsync(report, ct);
+            return report;
+        }
+        catch (Exception ex)
+        {
+            var report = new SyncRunReport(
+                table.Name,
+                SyncMode.PartitionRebuild,
+                startedAt,
+                DateTimeOffset.UtcNow,
+                0,
+                0,
+                0,
+                0,
+                Succeeded: false,
+                ErrorMessage: ex.Message);
+
+            await _stateStore.SaveSyncReportAsync(report, ct);
+            await TryNotifySyncFailureAsync(config, report, ct);
             return report;
         }
     }
@@ -270,6 +359,11 @@ public sealed class SyncEngineService : ISyncEngineService
                 Succeeded: true);
 
             await _stateStore.SaveInspectionReportAsync(report, ct);
+            if (mismatches.Count > 0)
+            {
+                await TryNotifyInspectionMismatchAsync(config, report, ct);
+            }
+
             return report;
         }
         catch (Exception ex)
@@ -348,7 +442,7 @@ public sealed class SyncEngineService : ISyncEngineService
         return (table with { Columns = discoveredColumns, PrimaryKeys = discoveredPks }, schema);
     }
 
-    private async Task RebuildSinglePartitionAtomicallyAsync(
+    private async Task<StreamStats> RebuildSinglePartitionAtomicallyAsync(
         LetheWakeConfig config,
         TableSyncConfig table,
         SourceConnectionConfig sourceConfig,
@@ -362,16 +456,18 @@ public sealed class SyncEngineService : ISyncEngineService
             var runToken = $"heal_{partitionDay:yyyyMMdd}_{DateTimeOffset.UtcNow:HHmmssfff}";
             SplitSpec singleSplit = new FullScanSplit($"p_{partitionDay:yyyyMMdd}");
 
-            await StreamSplitsToDorisAsync(
+            var stats = await StreamSplitsToDorisAsync(
                 config.Doris,
                 table,
                 [singleSplit],
                 (_, token) => adapter.ReadPartitionAsync(sourceConfig, table, partitionDay, token),
                 runToken,
                 temporaryPartitionName: tempPartition,
+                writeParallelism: Math.Max(1, table.WriteParallelism),
                 ct);
 
             await _dorisSink.ReplacePartitionWithTemporaryAsync(config.Doris, table, partitionDay, tempPartition, ct);
+            return stats;
         }
         catch
         {
@@ -387,120 +483,228 @@ public sealed class SyncEngineService : ISyncEngineService
         Func<SplitSpec, CancellationToken, IAsyncEnumerable<RowRecord>> readerFactory,
         string runToken,
         string? temporaryPartitionName,
+        int writeParallelism,
         CancellationToken ct)
     {
-        var channelCapacity = Math.Max(table.BatchRowCount * 2, 10_000);
-        var channel = Channel.CreateBounded<RowRecord>(new BoundedChannelOptions(channelCapacity)
+        var writerCount = Math.Max(1, writeParallelism);
+        var maxReadParallel = Math.Max(1, Math.Min(table.Parallelism, splits.Count));
+
+        // Bounded raw-batch channel provides backpressure without per-row Channel synchronization overhead.
+        var batchChannel = Channel.CreateBounded<RawBatch>(new BoundedChannelOptions(Math.Max(writerCount * 2, maxReadParallel * 2))
         {
             FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
+            SingleReader = writerCount == 1,
             SingleWriter = splits.Count <= 1
         });
 
-        var maxParallel = Math.Max(1, Math.Min(table.Parallelism, splits.Count));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var token = linkedCts.Token;
+
+        long rowsRead = 0;
+        long rowsLoaded = 0;
+        int batchesSent = 0;
+        long bytesSent = 0;
+        int batchSequence = -1;
+        var labelPrefix = SanitizeLabel(table.TargetTable);
+
+        var watermarkLock = new Lock();
+        DateTimeOffset? maxWatermarkTime = null;
+        long? maxWatermarkSeq = null;
+
+        void MergeLocalWatermark(DateTimeOffset? localTime, long? localSeq)
+        {
+            if (!localTime.HasValue && !localSeq.HasValue)
+            {
+                return;
+            }
+
+            lock (watermarkLock)
+            {
+                if (localTime.HasValue && (!maxWatermarkTime.HasValue || localTime.Value > maxWatermarkTime.Value))
+                {
+                    maxWatermarkTime = localTime.Value;
+                }
+
+                if (localSeq.HasValue && (!maxWatermarkSeq.HasValue || localSeq.Value > maxWatermarkSeq.Value))
+                {
+                    maxWatermarkSeq = localSeq.Value;
+                }
+            }
+        }
+
+        // Stage 1: Parallel split readers, each with its own local DorisRowEncoder (parallel CPU encoding, zero row-level Channel lock).
         var producerTask = Task.Run(async () =>
         {
             try
             {
-                using var gate = new SemaphoreSlim(maxParallel, maxParallel);
+                using var gate = new SemaphoreSlim(maxReadParallel, maxReadParallel);
                 var workerTasks = new List<Task>(splits.Count);
 
                 foreach (var split in splits)
                 {
-                    await gate.WaitAsync(ct);
+                    await gate.WaitAsync(token);
                     workerTasks.Add(Task.Run(async () =>
                     {
                         try
                         {
-                            await foreach (var row in readerFactory(split, ct).WithCancellation(ct))
+                            var encoder = new DorisRowEncoder(initialCapacity: Math.Min(table.MaxBatchBytes, 1024 * 1024));
+                            long localRows = 0;
+                            int batchRows = 0;
+                            DateTimeOffset? localMaxTime = null;
+                            long? localMaxSeq = null;
+
+                            async Task FlushLocalBatchAsync()
                             {
-                                await channel.Writer.WriteAsync(row, ct);
+                                if (batchRows == 0)
+                                {
+                                    return;
+                                }
+
+                                var seq = Interlocked.Increment(ref batchSequence);
+                                var label = $"{labelPrefix}_{runToken}_b{seq:D5}";
+                                var rawCopy = encoder.DetachRawCopy();
+                                batchRows = 0;
+
+                                await batchChannel.Writer.WriteAsync(new RawBatch(label, rawCopy), token);
                             }
+
+                            await foreach (var row in readerFactory(split, token).WithCancellation(token))
+                            {
+                                encoder.AppendRow(row);
+                                localRows++;
+                                batchRows++;
+
+                                if (row.WatermarkTime.HasValue &&
+                                    (!localMaxTime.HasValue || row.WatermarkTime.Value > localMaxTime.Value))
+                                {
+                                    localMaxTime = row.WatermarkTime.Value;
+                                }
+
+                                if (row.WatermarkSequence.HasValue &&
+                                    (!localMaxSeq.HasValue || row.WatermarkSequence.Value > localMaxSeq.Value))
+                                {
+                                    localMaxSeq = row.WatermarkSequence.Value;
+                                }
+
+                                if (batchRows >= table.BatchRowCount || encoder.WrittenBytes >= table.MaxBatchBytes)
+                                {
+                                    await FlushLocalBatchAsync();
+                                }
+                            }
+
+                            await FlushLocalBatchAsync();
+                            Interlocked.Add(ref rowsRead, localRows);
+                            MergeLocalWatermark(localMaxTime, localMaxSeq);
                         }
                         finally
                         {
                             gate.Release();
                         }
-                    }, ct));
+                    }, token));
                 }
 
                 await Task.WhenAll(workerTasks);
-                channel.Writer.TryComplete();
+                batchChannel.Writer.TryComplete();
             }
             catch (Exception ex)
             {
-                channel.Writer.TryComplete(ex);
+                batchChannel.Writer.TryComplete(ex);
+                await linkedCts.CancelAsync();
                 throw;
             }
-        }, ct);
+        }, token);
 
-        var encoder = new DorisRowEncoder();
-        long rowsRead = 0;
-        long rowsLoaded = 0;
-        int batchesSent = 0;
-        long bytesSent = 0;
-        int batchRows = 0;
-        DateTimeOffset? maxWatermarkTime = null;
-        long? maxWatermarkSeq = null;
-
-        async Task FlushBatchAsync()
+        // Stage 2: Parallel Zstd/Gzip compression + concurrent Doris Stream Load HTTP PUT writers.
+        var writerTasks = Enumerable.Range(0, writerCount).Select(_ => Task.Run(async () =>
         {
-            if (batchRows == 0)
+            try
             {
-                return;
+                await foreach (var batch in batchChannel.Reader.ReadAllAsync(token))
+                {
+                    var compressed = DorisRowEncoder.Compress(batch.RawPayload, dorisConfig.Compression);
+                    var result = await _dorisSink.WriteStreamLoadAsync(
+                        dorisConfig,
+                        table,
+                        compressed,
+                        batch.Label,
+                        dorisConfig.Compression,
+                        temporaryPartitionName,
+                        token);
+
+                    Interlocked.Increment(ref batchesSent);
+                    Interlocked.Add(ref bytesSent, compressed.Length);
+                    Interlocked.Add(ref rowsLoaded, result.LoadedRows);
+                }
             }
-
-            var payload = encoder.BuildPayload(dorisConfig.Compression);
-            var label = $"{SanitizeLabel(table.TargetTable)}_{runToken}_b{batchesSent:D5}";
-
-            var result = await _dorisSink.WriteStreamLoadAsync(
-                dorisConfig,
-                table,
-                payload,
-                label,
-                dorisConfig.Compression,
-                temporaryPartitionName,
-                ct);
-
-            batchesSent++;
-            bytesSent += payload.Length;
-            rowsLoaded += result.LoadedRows;
-            batchRows = 0;
-            encoder.Reset();
-        }
-
-        await foreach (var row in channel.Reader.ReadAllAsync(ct))
-        {
-            encoder.AppendRow(row);
-            rowsRead++;
-            batchRows++;
-
-            if (row.WatermarkTime.HasValue &&
-                (!maxWatermarkTime.HasValue || row.WatermarkTime.Value > maxWatermarkTime.Value))
+            catch
             {
-                maxWatermarkTime = row.WatermarkTime.Value;
+                await linkedCts.CancelAsync();
+                throw;
             }
+        }, token)).ToArray();
 
-            if (row.WatermarkSequence.HasValue &&
-                (!maxWatermarkSeq.HasValue || row.WatermarkSequence.Value > maxWatermarkSeq.Value))
-            {
-                maxWatermarkSeq = row.WatermarkSequence.Value;
-            }
-
-            if (batchRows >= table.BatchRowCount || encoder.WrittenBytes >= table.MaxBatchBytes)
-            {
-                await FlushBatchAsync();
-            }
-        }
-
-        await producerTask;
-        await FlushBatchAsync();
+        await Task.WhenAll([producerTask, .. writerTasks]);
 
         var observedWatermark = maxWatermarkTime.HasValue || maxWatermarkSeq.HasValue
             ? new SyncWatermark(maxWatermarkTime, maxWatermarkSeq, DateTimeOffset.UtcNow)
             : null;
 
         return new StreamStats(rowsRead, rowsLoaded, batchesSent, bytesSent, observedWatermark);
+    }
+
+    private async Task TryNotifySyncFailureAsync(LetheWakeConfig config, SyncRunReport report, CancellationToken ct)
+    {
+        if (_alertNotifier is null || !config.Alerts.NotifyOnSyncFailure || config.Alerts.Channel == AlertChannelKind.None)
+        {
+            return;
+        }
+
+        try
+        {
+            var lang = Messages.Resolve(null, config.Language);
+            var modeLabel = Messages.Get(lang, $"sync.mode.{report.Mode}");
+            var notification = new AlertNotification(
+                Severity: "ERROR",
+                Code: "sync_failed",
+                Title: Messages.Format(lang, "alert.sync_failed.title", report.TableName),
+                Body: Messages.Format(lang, "alert.sync_failed.body", modeLabel, report.ErrorMessage ?? "unknown"),
+                OccurredAtUtc: report.FinishedAtUtc);
+            await _alertNotifier.SendAsync(config.Alerts, notification, ct);
+        }
+        catch
+        {
+            // Never mask the original sync failure due to webhook network issues.
+        }
+    }
+
+    private async Task TryNotifyInspectionMismatchAsync(LetheWakeConfig config, InspectionReport report, CancellationToken ct)
+    {
+        if (_alertNotifier is null || !config.Alerts.NotifyOnInspectionMismatch || config.Alerts.Channel == AlertChannelKind.None)
+        {
+            return;
+        }
+
+        try
+        {
+            var lang = Messages.Resolve(null, config.Language);
+            var notification = new AlertNotification(
+                Severity: report.HealedPartitions.Count == report.Mismatches.Count ? "WARN" : "ERROR",
+                Code: "inspection_mismatch",
+                Title: Messages.Format(lang, "alert.inspect_mismatch.title", report.TableName),
+                Body: Messages.Format(
+                    lang,
+                    "alert.inspect_mismatch.body",
+                    report.FromDay.ToString("yyyy-MM-dd"),
+                    report.ToDay.ToString("yyyy-MM-dd"),
+                    report.Mismatches.Count,
+                    report.HealedPartitions.Count),
+                OccurredAtUtc: report.CheckedAtUtc);
+            await _alertNotifier.SendAsync(config.Alerts, notification, ct);
+        }
+        catch
+        {
+            // Never fail inspection because alert webhook was unreachable.
+        }
     }
 
     private static SyncWatermark? AttachFingerprint(SyncWatermark? watermark, string? fingerprint)
@@ -574,6 +778,8 @@ public sealed class SyncEngineService : ISyncEngineService
 
         return new string(buf);
     }
+
+    private sealed record RawBatch(string Label, byte[] RawPayload);
 
     private sealed record StreamStats(
         long RowsRead,

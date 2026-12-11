@@ -1,0 +1,25 @@
+services:
+  mysql-synthetic:
+    image: mysql:8.4
+    container_name: lethewake-mysql-synthetic
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+      MYSQL_DATABASE: wms_synthetic
+    ports:
+      - "13306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-proot_password"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  doris-synthetic:
+    image: apache/doris:all-in-one-4.1.3
+    container_name: lethewake-doris-synthetic
+    ports:
+      - "18030:8030"
+      - "18040:8040"
+      - "19030:9030"
+    environment:
+      FE_SERVERS: "fe1:127.0.0.1:9010"
+      FE_ID: "1"

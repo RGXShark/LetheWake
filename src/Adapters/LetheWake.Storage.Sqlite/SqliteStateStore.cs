@@ -138,6 +138,136 @@ public sealed class SqliteStateStore : IStateStore
         return new SyncWatermark(lastUpdate, lastSeq, updatedAt, fingerprint);
     }
 
+    public async Task<IReadOnlyList<StoredWatermarkEntry>> GetAllWatermarksAsync(string projectName, CancellationToken ct)
+    {
+        const string sql = """
+            SELECT table_name, last_update_time, last_sequence, updated_at_utc, schema_fingerprint
+            FROM sync_watermarks
+            WHERE project_name = $project
+            ORDER BY table_name
+            """;
+
+        var list = new List<StoredWatermarkEntry>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqliteCommand(sql, conn);
+        cmd.Parameters.AddWithValue("$project", projectName);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var tableName = reader.GetString(0);
+            DateTimeOffset? lastUpdate = reader.IsDBNull(1) ? null : DateTimeOffset.Parse(reader.GetString(1));
+            long? lastSeq = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+            var updatedAt = DateTimeOffset.Parse(reader.GetString(3));
+            var fp = reader.IsDBNull(4) ? null : reader.GetString(4);
+            list.Add(new StoredWatermarkEntry(projectName, tableName, new SyncWatermark(lastUpdate, lastSeq, updatedAt, fp)));
+        }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<SyncRunReport>> GetRecentSyncReportsAsync(string? tableName, int limit, CancellationToken ct)
+    {
+        var boundedLimit = Math.Clamp(limit, 1, 500);
+        var sql = string.IsNullOrWhiteSpace(tableName)
+            ? """
+              SELECT table_name, mode, started_at_utc, finished_at_utc, rows_read, rows_loaded, batches_sent, bytes_sent, succeeded, error_message
+              FROM sync_run_history
+              ORDER BY id DESC
+              LIMIT $limit
+              """
+            : """
+              SELECT table_name, mode, started_at_utc, finished_at_utc, rows_read, rows_loaded, batches_sent, bytes_sent, succeeded, error_message
+              FROM sync_run_history
+              WHERE table_name = $table
+              ORDER BY id DESC
+              LIMIT $limit
+              """;
+
+        var list = new List<SyncRunReport>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqliteCommand(sql, conn);
+        if (!string.IsNullOrWhiteSpace(tableName))
+        {
+            cmd.Parameters.AddWithValue("$table", tableName);
+        }
+
+        cmd.Parameters.AddWithValue("$limit", boundedLimit);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var mode = Enum.TryParse<SyncMode>(reader.GetString(1), true, out var parsed) ? parsed : SyncMode.Incremental;
+            list.Add(new SyncRunReport(
+                reader.GetString(0),
+                mode,
+                DateTimeOffset.Parse(reader.GetString(2)),
+                DateTimeOffset.Parse(reader.GetString(3)),
+                reader.GetInt64(4),
+                reader.GetInt64(5),
+                reader.GetInt32(6),
+                reader.GetInt64(7),
+                reader.GetInt32(8) != 0,
+                reader.IsDBNull(9) ? null : reader.GetString(9)));
+        }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<InspectionReport>> GetRecentInspectionReportsAsync(string? tableName, int limit, CancellationToken ct)
+    {
+        var boundedLimit = Math.Clamp(limit, 1, 500);
+        var sql = string.IsNullOrWhiteSpace(tableName)
+            ? """
+              SELECT table_name, from_day, to_day, checked_at_utc, details_json, succeeded, error_message
+              FROM inspection_history
+              ORDER BY id DESC
+              LIMIT $limit
+              """
+            : """
+              SELECT table_name, from_day, to_day, checked_at_utc, details_json, succeeded, error_message
+              FROM inspection_history
+              WHERE table_name = $table
+              ORDER BY id DESC
+              LIMIT $limit
+              """;
+
+        var list = new List<InspectionReport>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqliteCommand(sql, conn);
+        if (!string.IsNullOrWhiteSpace(tableName))
+        {
+            cmd.Parameters.AddWithValue("$table", tableName);
+        }
+
+        cmd.Parameters.AddWithValue("$limit", boundedLimit);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var detailsJson = reader.GetString(4);
+            var details = JsonSerializer.Deserialize<InspectionDetailsDto>(detailsJson);
+            list.Add(new InspectionReport(
+                reader.GetString(0),
+                DateOnly.Parse(reader.GetString(1)),
+                DateOnly.Parse(reader.GetString(2)),
+                DateTimeOffset.Parse(reader.GetString(3)),
+                details?.Mismatches ?? [],
+                details?.HealedPartitions ?? [],
+                reader.GetInt32(5) != 0,
+                reader.IsDBNull(6) ? null : reader.GetString(6)));
+        }
+
+        return list;
+    }
+
+    private sealed record InspectionDetailsDto(
+        List<PartitionDiff>? Mismatches,
+        List<DateOnly>? HealedPartitions);
+
     public async Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct)
     {
         const string sql = """

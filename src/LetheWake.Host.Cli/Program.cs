@@ -2,7 +2,9 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using LetheWake.Contracts;
 using LetheWake.Core;
+using LetheWake.Core.Diagnostics;
 using LetheWake.Core.Localization;
+using LetheWake.Core.Notifications;
 using LetheWake.Core.Translation;
 #if LETHEWAKE_SINK_DORIS
 using LetheWake.Sink.Doris;
@@ -78,7 +80,9 @@ internal static class Program
         throw new InvalidOperationException("No state storage adapter is compiled into this LetheWake target build.");
 #endif
 
-        var engine = new SyncEngineService(adapters, dorisSink, stateStore);
+        using var alertNotifier = new WebhookAlertNotifier();
+        var fileLogger = new RollingFileLogger(config.Logging);
+        var engine = new SyncEngineService(adapters, dorisSink, stateStore, alertNotifier);
 
         var targets = SelectTables(config, tableFilter);
         if (command != "check" && targets.Count == 0)
@@ -94,10 +98,10 @@ internal static class Program
                 "check" => await RunCheckAsync(lang, config, adapters, dorisSink, cts.Token),
                 "describe" => await RunDescribeAsync(lang, engine, config, targets, HasFlag(args, "--ddl"), cts.Token),
                 "preview" => await RunPreviewAsync(lang, engine, config, targets, GetIntOption(args, "--limit", 20), cts.Token),
-                "sync-full" => await RunSyncAsync(lang, engine, config, targets, SyncMode.Full, cts.Token),
-                "sync-inc" => await RunSyncAsync(lang, engine, config, targets, SyncMode.Incremental, cts.Token),
-                "inspect" => await RunInspectAsync(lang, engine, config, targets, HasFlag(args, "--heal") ? true : HasFlag(args, "--no-heal") ? false : null, cts.Token),
-                "daemon" => await RunDaemonAsync(lang, engine, config, targets, GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
+                "sync-full" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Full, cts.Token),
+                "sync-inc" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Incremental, cts.Token),
+                "inspect" => await RunInspectAsync(lang, engine, fileLogger, config, targets, HasFlag(args, "--heal") ? true : HasFlag(args, "--no-heal") ? false : null, cts.Token),
+                "daemon" => await RunDaemonAsync(lang, engine, fileLogger, config, targets, GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
                 _ => UnknownCommand(lang, command)
             };
         }
@@ -253,6 +257,7 @@ internal static class Program
     private static async Task<int> RunSyncAsync(
         AppLanguage lang,
         ISyncEngineService engine,
+        RollingFileLogger logger,
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         SyncMode mode,
@@ -262,13 +267,16 @@ internal static class Program
         var modeLabel = Messages.Get(lang, $"sync.mode.{mode}");
         foreach (var table in tables)
         {
-            Console.WriteLine(Messages.Format(lang, "sync.starting", modeLabel, table.Name, table.TargetTable));
+            var startMsg = Messages.Format(lang, "sync.starting", modeLabel, table.Name, table.TargetTable);
+            Console.WriteLine(startMsg);
+            logger.Info(startMsg);
+
             var report = await engine.RunTableSyncAsync(config, table, mode, ct);
             var elapsed = (report.FinishedAtUtc - report.StartedAtUtc).TotalSeconds.ToString("F2");
 
             if (report.Succeeded)
             {
-                Console.WriteLine(Messages.Format(
+                var okMsg = Messages.Format(
                     lang,
                     "sync.ok",
                     table.Name,
@@ -276,12 +284,16 @@ internal static class Program
                     report.RowsLoaded,
                     report.BatchesSent,
                     report.BytesSent,
-                    elapsed));
+                    elapsed);
+                Console.WriteLine(okMsg);
+                logger.Info(okMsg);
             }
             else
             {
                 exitCode = 1;
-                Console.Error.WriteLine(Messages.Format(lang, "sync.fail", table.Name, report.ErrorMessage));
+                var errMsg = Messages.Format(lang, "sync.fail", table.Name, report.ErrorMessage);
+                Console.Error.WriteLine(errMsg);
+                logger.Error(errMsg);
             }
         }
 
@@ -291,6 +303,7 @@ internal static class Program
     private static async Task<int> RunInspectAsync(
         AppLanguage lang,
         ISyncEngineService engine,
+        RollingFileLogger logger,
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         bool? autoHealOverride,
@@ -299,29 +312,36 @@ internal static class Program
         var exitCode = 0;
         foreach (var table in tables)
         {
-            Console.WriteLine(Messages.Format(lang, "inspect.starting", table.Name));
+            var startMsg = Messages.Format(lang, "inspect.starting", table.Name);
+            Console.WriteLine(startMsg);
+            logger.Info(startMsg);
+
             var report = await engine.RunInspectionAsync(config, table, autoHealOverride, ct);
 
             if (!report.Succeeded)
             {
                 exitCode = 1;
-                Console.Error.WriteLine(Messages.Format(lang, "inspect.fail", table.Name, report.ErrorMessage));
+                var errMsg = Messages.Format(lang, "inspect.fail", table.Name, report.ErrorMessage);
+                Console.Error.WriteLine(errMsg);
+                logger.Error(errMsg);
                 continue;
             }
 
-            Console.WriteLine(Messages.Format(
+            var okMsg = Messages.Format(
                 lang,
                 "inspect.ok",
                 table.Name,
                 report.FromDay.ToString("yyyy-MM-dd"),
                 report.ToDay.ToString("yyyy-MM-dd"),
                 report.Mismatches.Count,
-                report.HealedPartitions.Count));
+                report.HealedPartitions.Count);
+            Console.WriteLine(okMsg);
+            logger.Info(okMsg);
 
             foreach (var diff in report.Mismatches)
             {
                 var reasonLabel = Messages.Get(lang, $"diff.{diff.Reason}");
-                Console.WriteLine(Messages.Format(
+                var line = Messages.Format(
                     lang,
                     "inspect.diff_line",
                     diff.PartitionDay.ToString("yyyy-MM-dd"),
@@ -329,7 +349,9 @@ internal static class Program
                     diff.SourceRowCount,
                     diff.TargetRowCount,
                     diff.SourceChecksum?.ToString() ?? "-",
-                    diff.TargetChecksum?.ToString() ?? "-"));
+                    diff.TargetChecksum?.ToString() ?? "-");
+                Console.WriteLine(line);
+                logger.Info(line);
             }
         }
 
@@ -339,23 +361,26 @@ internal static class Program
     private static async Task<int> RunDaemonAsync(
         AppLanguage lang,
         ISyncEngineService engine,
+        RollingFileLogger logger,
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         int incIntervalSeconds,
         int inspectIntervalMinutes,
         CancellationToken ct)
     {
-        Console.WriteLine(Messages.Format(lang, "daemon.started", tables.Count, incIntervalSeconds, inspectIntervalMinutes));
+        var startMsg = Messages.Format(lang, "daemon.started", tables.Count, incIntervalSeconds, inspectIntervalMinutes);
+        Console.WriteLine(startMsg);
+        logger.Info(startMsg);
 
         var nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
 
         while (!ct.IsCancellationRequested)
         {
-            await RunSyncAsync(lang, engine, config, tables, SyncMode.Incremental, ct);
+            await RunSyncAsync(lang, engine, logger, config, tables, SyncMode.Incremental, ct);
 
             if (DateTimeOffset.UtcNow >= nextInspectAt)
             {
-                await RunInspectAsync(lang, engine, config, tables, autoHealOverride: null, ct);
+                await RunInspectAsync(lang, engine, logger, config, tables, autoHealOverride: null, ct);
                 nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
             }
 
@@ -369,7 +394,9 @@ internal static class Program
             }
         }
 
-        Console.WriteLine(Messages.Get(lang, "daemon.stopped"));
+        var stopMsg = Messages.Get(lang, "daemon.stopped");
+        Console.WriteLine(stopMsg);
+        logger.Info(stopMsg);
         return 0;
     }
 

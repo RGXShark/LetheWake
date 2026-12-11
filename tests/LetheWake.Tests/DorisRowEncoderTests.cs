@@ -27,6 +27,18 @@ public sealed class DorisRowEncoderTests
         Assert.Equal(expected, raw);
     }
 
+    [Fact]
+    public void AppendRow_FormatsDateTimeMicrosecondsAndDateOnlyExact()
+    {
+        var encoder = new DorisRowEncoder();
+        var dt = new DateTime(2026, 12, 11, 8, 5, 9).AddMicroseconds(123456);
+        var dateOnly = new DateOnly(2026, 1, 9);
+        encoder.AppendRow(new RowRecord([dt, dateOnly]));
+
+        var raw = Encoding.UTF8.GetString(encoder.BuildPayload(CompressionKind.None));
+        Assert.Equal("2026-12-11 08:05:09.123456\u00012026-01-09\u00010\u0002", raw);
+    }
+
     [Theory]
     [InlineData(CompressionKind.Zstd)]
     [InlineData(CompressionKind.Gzip)]

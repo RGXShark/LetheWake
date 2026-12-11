@@ -1,6 +1,7 @@
 using System.Data;
 using System.Runtime.CompilerServices;
 using LetheWake.Contracts;
+using LetheWake.Core.Security;
 using LetheWake.Core.Translation;
 using Oracle.ManagedDataAccess.Client;
 
@@ -8,7 +9,8 @@ namespace LetheWake.Sources.Oracle;
 
 /// <summary>
 /// Pure-managed Oracle source adapter backed by Oracle.ManagedDataAccess.Core (no JVM, no Instant Client).
-/// All SQL emission is delegated to OracleSqlWriter (NameGuard-checked, bind-parameterized).
+/// Supports multi-tier parallel splitting (ROWID extents -> PartitionColumn time ranges -> numeric PK ranges -> full scan),
+/// UPDATE_TIME / MLOG$_ incremental modes, 38-digit NUMBER overflow protection, and cross-DB MD5 partition fingerprints.
 /// </summary>
 public sealed class OracleSourceAdapter : ISourceAdapter
 {
@@ -16,7 +18,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
 
     public async Task TestConnectionAsync(SourceConnectionConfig connection, CancellationToken ct)
     {
-        await using var conn = new OracleConnection(connection.ConnectionString);
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = new OracleCommand("SELECT 1 FROM DUAL", conn);
         _ = await cmd.ExecuteScalarAsync(ct);
@@ -27,7 +29,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
         TableSyncConfig table,
         CancellationToken ct)
     {
-        await using var conn = new OracleConnection(connection.ConnectionString);
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
 
         var pkSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -83,42 +85,38 @@ public sealed class OracleSourceAdapter : ISourceAdapter
             return [new FullScanSplit("full_0")];
         }
 
-        // Physical ROWID extent splitting (uses user_extents or dba_extents when cross-schema).
-        // Falls back cleanly to a single full scan if extent dictionary views are not granted.
-        try
+        var connStr = CredentialResolver.ResolveConnectionString(connection);
+
+        // Tier 1: Physical ROWID extent splitting (zero index overhead, requires user_extents or dba_extents).
+        var rowIdSplits = await TryPlanRowIdSplitsAsync(connStr, connection.CommandTimeoutSeconds, table, desiredSplits, ct);
+        if (rowIdSplits is { Count: > 0 })
         {
-            var stmt = OracleSqlWriter.WriteExtentRangesQuery(table.SourceSchema, table.SourceTable, desiredSplits);
-            await using var conn = new OracleConnection(connection.ConnectionString);
-            await conn.OpenAsync(ct);
-            await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
-
-            var ranges = new List<(string Start, string End)>();
-            await using var reader = await cmd.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-            {
-                ranges.Add((reader.GetString(0), reader.GetString(1)));
-            }
-
-            if (ranges.Count == 0)
-            {
-                return [new FullScanSplit("full_0")];
-            }
-
-            var chunkSize = (int)Math.Ceiling(ranges.Count / (double)desiredSplits);
-            var splits = new List<SplitSpec>(desiredSplits);
-            for (var i = 0; i < ranges.Count; i += chunkSize)
-            {
-                var startRid = ranges[i].Start;
-                var endRid = ranges[Math.Min(i + chunkSize - 1, ranges.Count - 1)].End;
-                splits.Add(new OracleRowIdRangeSplit($"rowid_{splits.Count:D3}", startRid, endRid));
-            }
-
-            return splits;
+            return rowIdSplits;
         }
-        catch
+
+        // Tier 2: PartitionColumn time-range splitting (works for least-privilege read-only MES accounts).
+        if (!string.IsNullOrWhiteSpace(table.PartitionColumn))
         {
-            return [new FullScanSplit("full_0")];
+            var timeSplits = await TryPlanTimeRangeSplitsAsync(
+                connStr, connection.CommandTimeoutSeconds, table, table.PartitionColumn, desiredSplits, ct);
+            if (timeSplits is { Count: > 0 })
+            {
+                return timeSplits;
+            }
         }
+
+        // Tier 3: Single numeric primary-key range splitting.
+        if (table.PrimaryKeys.Count == 1)
+        {
+            var pkSplits = await TryPlanNumericPkSplitsAsync(
+                connStr, connection.CommandTimeoutSeconds, table, table.PrimaryKeys[0], desiredSplits, ct);
+            if (pkSplits is { Count: > 0 })
+            {
+                return pkSplits;
+            }
+        }
+
+        return [new FullScanSplit("full_0")];
     }
 
     public async IAsyncEnumerable<RowRecord> ReadSplitAsync(
@@ -129,7 +127,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
     {
         var stmt = OracleSqlWriter.WriteSelect(table, split);
 
-        await using var conn = new OracleConnection(connection.ConnectionString);
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 
@@ -184,7 +182,8 @@ public sealed class OracleSourceAdapter : ISourceAdapter
                 "inc_mlog",
                 table.OracleMlogTable,
                 table.PrimaryKeys,
-                watermark?.LastSequence ?? 0L);
+                watermark?.LastSequence ?? 0L,
+                table.MlogMaxBatchRows);
         }
         else
         {
@@ -232,7 +231,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
         var stmt = OracleSqlWriter.WritePartitionFingerprintsQuery(table, fromDay, toDay);
         var results = new List<PartitionFingerprint>();
 
-        await using var conn = new OracleConnection(connection.ConnectionString);
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 
@@ -242,7 +241,8 @@ public sealed class OracleSourceAdapter : ISourceAdapter
             var day = DateOnly.FromDateTime(reader.GetDateTime(0));
             var count = reader.GetInt64(1);
             decimal? checksum = reader.IsDBNull(2) ? null : Convert.ToDecimal(reader.GetValue(2));
-            results.Add(new PartitionFingerprint(day, count, checksum));
+            long? hashSum = reader.IsDBNull(3) ? null : Convert.ToInt64(reader.GetValue(3));
+            results.Add(new PartitionFingerprint(day, count, checksum, hashSum));
         }
 
         return results;
@@ -265,10 +265,153 @@ public sealed class OracleSourceAdapter : ISourceAdapter
         var stmt = OracleSqlWriter.WritePurgeMlogStatement(
             table.SourceSchema, table.OracleMlogTable, watermark.LastSequence.Value);
 
-        await using var conn = new OracleConnection(connection.ConnectionString);
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<IReadOnlyList<SplitSpec>?> TryPlanRowIdSplitsAsync(
+        string connStr,
+        int timeoutSeconds,
+        TableSyncConfig table,
+        int desiredSplits,
+        CancellationToken ct)
+    {
+        try
+        {
+            var stmt = OracleSqlWriter.WriteExtentRangesQuery(table.SourceSchema, table.SourceTable, desiredSplits);
+            await using var conn = new OracleConnection(connStr);
+            await conn.OpenAsync(ct);
+            await using var cmd = CreateCommand(conn, stmt, timeoutSeconds);
+
+            var ranges = new List<(string Start, string End)>();
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                ranges.Add((reader.GetString(0), reader.GetString(1)));
+            }
+
+            if (ranges.Count == 0)
+            {
+                return null;
+            }
+
+            var chunkSize = (int)Math.Ceiling(ranges.Count / (double)desiredSplits);
+            var splits = new List<SplitSpec>(desiredSplits);
+            for (var i = 0; i < ranges.Count; i += chunkSize)
+            {
+                var startRid = ranges[i].Start;
+                var endRid = ranges[Math.Min(i + chunkSize - 1, ranges.Count - 1)].End;
+                splits.Add(new OracleRowIdRangeSplit($"rowid_{splits.Count:D3}", startRid, endRid));
+            }
+
+            return splits;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<IReadOnlyList<SplitSpec>?> TryPlanTimeRangeSplitsAsync(
+        string connStr,
+        int timeoutSeconds,
+        TableSyncConfig table,
+        string timeColumn,
+        int desiredSplits,
+        CancellationToken ct)
+    {
+        try
+        {
+            var stmt = OracleSqlWriter.WriteTimeBoundsQuery(table, timeColumn);
+            await using var conn = new OracleConnection(connStr);
+            await conn.OpenAsync(ct);
+            await using var cmd = CreateCommand(conn, stmt, timeoutSeconds);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+
+            if (!await reader.ReadAsync(ct) || reader.IsDBNull(0) || reader.IsDBNull(1))
+            {
+                return null;
+            }
+
+            var minTs = reader.GetDateTime(0);
+            var maxTs = reader.GetDateTime(1);
+            if (maxTs <= minTs)
+            {
+                return null;
+            }
+
+            // Add 1 second to make upper bound exclusive cover maxTs cleanly.
+            var endBound = maxTs.AddSeconds(1);
+            var totalTicks = endBound.Ticks - minTs.Ticks;
+            var stepTicks = Math.Max(TimeSpan.TicksPerSecond, (totalTicks + desiredSplits - 1) / desiredSplits);
+            var splits = new List<SplitSpec>(desiredSplits);
+
+            for (var cursor = minTs; cursor < endBound; )
+            {
+                var next = cursor.AddTicks(stepTicks);
+                if (next > endBound)
+                {
+                    next = endBound;
+                }
+
+                splits.Add(new TimeRangeSplit($"time_{splits.Count:D3}", timeColumn, cursor, next));
+                cursor = next;
+            }
+
+            return splits;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<IReadOnlyList<SplitSpec>?> TryPlanNumericPkSplitsAsync(
+        string connStr,
+        int timeoutSeconds,
+        TableSyncConfig table,
+        string pkColumn,
+        int desiredSplits,
+        CancellationToken ct)
+    {
+        try
+        {
+            var stmt = OracleSqlWriter.WritePrimaryKeyBoundsQuery(table, pkColumn);
+            await using var conn = new OracleConnection(connStr);
+            await conn.OpenAsync(ct);
+            await using var cmd = CreateCommand(conn, stmt, timeoutSeconds);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+
+            if (!await reader.ReadAsync(ct) || reader.IsDBNull(0) || reader.IsDBNull(1))
+            {
+                return null;
+            }
+
+            if (!long.TryParse(reader.GetValue(0).ToString(), out var minId) ||
+                !long.TryParse(reader.GetValue(1).ToString(), out var maxId) ||
+                maxId <= minId)
+            {
+                return null;
+            }
+
+            var span = maxId - minId + 1;
+            var step = Math.Max(1L, (span + desiredSplits - 1) / desiredSplits);
+            var splits = new List<SplitSpec>(desiredSplits);
+
+            for (var start = minId; start <= maxId; start += step)
+            {
+                var end = Math.Min(maxId, start + step - 1);
+                splits.Add(new NumericRangeSplit($"pk_{splits.Count:D3}", pkColumn, start, end));
+            }
+
+            return splits;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static OracleCommand CreateCommand(OracleConnection conn, SqlStatement stmt, int timeoutSeconds)

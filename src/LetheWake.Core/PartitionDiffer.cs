@@ -29,7 +29,9 @@ public static class PartitionDiffer
                         0,
                         src.NumericChecksum,
                         null,
-                        "MissingInTarget"));
+                        "MissingInTarget",
+                        src.HashChecksum,
+                        null));
                 }
                 continue;
             }
@@ -44,7 +46,9 @@ public static class PartitionDiffer
                         dst.RowCount,
                         null,
                         dst.NumericChecksum,
-                        "ExtraInTarget"));
+                        "ExtraInTarget",
+                        null,
+                        dst.HashChecksum));
                 }
                 continue;
             }
@@ -57,7 +61,9 @@ public static class PartitionDiffer
                     dst.RowCount,
                     src.NumericChecksum,
                     dst.NumericChecksum,
-                    "RowCountMismatch"));
+                    "RowCountMismatch",
+                    src.HashChecksum,
+                    dst.HashChecksum));
                 continue;
             }
 
@@ -73,7 +79,26 @@ public static class PartitionDiffer
                         dst.RowCount,
                         src.NumericChecksum,
                         dst.NumericChecksum,
-                        "ChecksumMismatch"));
+                        "ChecksumMismatch",
+                        src.HashChecksum,
+                        dst.HashChecksum));
+                    continue;
+                }
+            }
+
+            if (src.HashChecksum.HasValue || dst.HashChecksum.HasValue)
+            {
+                if (src.HashChecksum != dst.HashChecksum)
+                {
+                    diffs.Add(new PartitionDiff(
+                        day,
+                        src.RowCount,
+                        dst.RowCount,
+                        src.NumericChecksum,
+                        dst.NumericChecksum,
+                        "HashChecksumMismatch",
+                        src.HashChecksum,
+                        dst.HashChecksum));
                 }
             }
         }

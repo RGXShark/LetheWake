@@ -20,8 +20,9 @@ lethewake/
 │   └── doris-4.0-ddl-template.sql         # Reference Doris 4.x ODS + Async MV DDL
 ├── src/
 │   ├── LetheWake.Contracts/               # Zero-dependency contracts, typed SplitSpec AST, DTOs
-│   ├── LetheWake.Core/                    # Streaming Channel engine, DorisRowEncoder, Translation/*SqlWriter, PartitionDiffer
+│   ├── LetheWake.Core/                    # Streaming Channel engine, DorisRowEncoder, Localization, Notifications, Translation/*SqlWriter
 │   ├── LetheWake.Host.Cli/                # Standalone CLI & daemon host (`lethewake`), target-gated packaging
+│   ├── LetheWake.Host.Web/                # Bilingual Web Operations Console (`lethewake-web`), target-gated packaging
 │   └── Adapters/                          # Independently target-packaged database/storage adapters
 │       ├── LetheWake.Sources.Oracle/      # Pure-managed Oracle adapter (Oracle.ManagedDataAccess.Core)
 │       ├── LetheWake.Sources.MySql/       # MySQL adapter (MySqlConnector)
@@ -42,6 +43,7 @@ dotnet run --project src/LetheWake.Host.Cli -- --help
 dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=oracle+doris -o artifacts/oracle-doris
 dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=mysql+doris  -o artifacts/mysql-doris
 dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=all          -o artifacts/all
+dotnet publish src/LetheWake.Host.Web -c Release -p:LetheWakeTargets=all          -o artifacts/web-all
 ```
 
 CLI exit codes: `0` success, `1` execution failure, `2` invalid arguments / config / target busy, `130` cancelled.

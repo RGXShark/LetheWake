@@ -37,11 +37,13 @@ public sealed partial class ArchitectureTests
         Assert.Contains("LetheWake.Contracts.csproj", projectRefs[0], StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public void HostCliProject_GatesSourceAdaptersByTargetCondition()
+    [Theory]
+    [InlineData("src/LetheWake.Host.Cli/LetheWake.Host.Cli.csproj")]
+    [InlineData("src/LetheWake.Host.Web/LetheWake.Host.Web.csproj")]
+    public void HostProjects_GateAdaptersByTargetCondition(string relativeCsproj)
     {
         var repoRoot = FindRepoRoot();
-        var csprojPath = Path.Combine(repoRoot, "src", "LetheWake.Host.Cli", "LetheWake.Host.Cli.csproj");
+        var csprojPath = Path.Combine(repoRoot, relativeCsproj);
         var doc = XDocument.Load(csprojPath);
 
         var adapterRefs = doc.Descendants("ProjectReference")
@@ -54,7 +56,7 @@ public sealed partial class ArchitectureTests
             var condition = reference.Attribute("Condition")?.Value;
             Assert.False(
                 string.IsNullOrWhiteSpace(condition),
-                $"Adapter ProjectReference '{reference.Attribute("Include")?.Value}' must carry a target Condition.");
+                $"Adapter ProjectReference '{reference.Attribute("Include")?.Value}' in '{relativeCsproj}' must carry a target Condition.");
         }
     }
 
@@ -67,7 +69,8 @@ public sealed partial class ArchitectureTests
             Path.Combine(repoRoot, "src", "Adapters", "LetheWake.Sources.Oracle"),
             Path.Combine(repoRoot, "src", "Adapters", "LetheWake.Sources.MySql"),
             Path.Combine(repoRoot, "src", "Adapters", "LetheWake.Sink.Doris"),
-            Path.Combine(repoRoot, "src", "LetheWake.Host.Cli")
+            Path.Combine(repoRoot, "src", "LetheWake.Host.Cli"),
+            Path.Combine(repoRoot, "src", "LetheWake.Host.Web")
         };
 
         var violations = new List<string>();

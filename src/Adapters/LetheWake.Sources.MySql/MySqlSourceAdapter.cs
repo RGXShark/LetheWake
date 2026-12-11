@@ -1,6 +1,7 @@
 using System.Data;
 using System.Runtime.CompilerServices;
 using LetheWake.Contracts;
+using LetheWake.Core.Security;
 using LetheWake.Core.Translation;
 using MySqlConnector;
 
@@ -16,7 +17,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
 
     public async Task TestConnectionAsync(SourceConnectionConfig connection, CancellationToken ct)
     {
-        await using var conn = new MySqlConnection(connection.ConnectionString);
+        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = new MySqlCommand("SELECT 1", conn);
         _ = await cmd.ExecuteScalarAsync(ct);
@@ -30,7 +31,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         var stmt = MySqlSqlWriter.WriteDescribeColumnsQuery(table.SourceSchema, table.SourceTable);
         var cols = new List<ColumnSchema>();
 
-        await using var conn = new MySqlConnection(connection.ConnectionString);
+        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -68,7 +69,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         try
         {
             var stmt = MySqlSqlWriter.WritePrimaryKeyBoundsQuery(table, pkCol);
-            await using var conn = new MySqlConnection(connection.ConnectionString);
+            await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
             await conn.OpenAsync(ct);
             await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -111,7 +112,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
     {
         var stmt = MySqlSqlWriter.WriteSelect(table, split);
 
-        await using var conn = new MySqlConnection(connection.ConnectionString);
+        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 
@@ -180,7 +181,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         var stmt = MySqlSqlWriter.WritePartitionFingerprintsQuery(table, fromDay, toDay);
         var results = new List<PartitionFingerprint>();
 
-        await using var conn = new MySqlConnection(connection.ConnectionString);
+        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 
@@ -190,7 +191,8 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
             var day = DateOnly.FromDateTime(reader.GetDateTime(0));
             var count = reader.GetInt64(1);
             decimal? checksum = reader.IsDBNull(2) ? null : reader.GetDecimal(2);
-            results.Add(new PartitionFingerprint(day, count, checksum));
+            long? hashSum = reader.IsDBNull(3) ? null : reader.GetInt64(3);
+            results.Add(new PartitionFingerprint(day, count, checksum, hashSum));
         }
 
         return results;

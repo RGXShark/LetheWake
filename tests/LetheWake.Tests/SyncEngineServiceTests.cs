@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using LetheWake.Contracts;
@@ -363,9 +364,38 @@ public sealed class SyncEngineServiceTests
             string? temporaryPartitionName,
             CancellationToken ct)
         {
-            StreamLoads.Add((label, temporaryPartitionName));
-            var rows = label.EndsWith("b00002", StringComparison.Ordinal) ? 1L : 2L;
+            lock (StreamLoads)
+            {
+                StreamLoads.Add((label, temporaryPartitionName));
+            }
+
+            var rawBytes = DecompressForCount(payload.ToArray(), compression);
+            long rows = 0;
+            foreach (var b in rawBytes)
+            {
+                if (b == DorisRowEncoder.LineDelimiter)
+                {
+                    rows++;
+                }
+            }
+
             return Task.FromResult(new StreamLoadResult(label, "Success", rows, 0, payload.Length, "OK"));
+        }
+
+        private static byte[] DecompressForCount(byte[] data, CompressionKind compression)
+        {
+            if (compression == CompressionKind.None)
+            {
+                return data;
+            }
+
+            using var input = new MemoryStream(data);
+            using var output = new MemoryStream();
+            using Stream stream = compression == CompressionKind.Zstd
+                ? new ZstandardStream(input, CompressionMode.Decompress)
+                : new GZipStream(input, CompressionMode.Decompress);
+            stream.CopyTo(output);
+            return output.ToArray();
         }
 
         public Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(

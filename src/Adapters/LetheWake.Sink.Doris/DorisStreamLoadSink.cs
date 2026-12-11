@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using LetheWake.Contracts;
+using LetheWake.Core.Security;
 using LetheWake.Core.Translation;
 using MySqlConnector;
 
@@ -52,27 +53,29 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         string? temporaryPartitionName,
         CancellationToken ct)
     {
-        var endpoints = ParseEndpoints(sink.DirectToBe && !string.IsNullOrWhiteSpace(sink.BeHttpEndpoints)
+        var feEndpoints = ParseEndpoints(sink.FeHttpEndpoints);
+        var writeEndpoints = ParseEndpoints(sink.DirectToBe && !string.IsNullOrWhiteSpace(sink.BeHttpEndpoints)
             ? sink.BeHttpEndpoints!
             : sink.FeHttpEndpoints);
 
-        if (endpoints.Length == 0)
+        if (writeEndpoints.Length == 0)
         {
             throw new InvalidOperationException("No Doris HTTP endpoints configured.");
         }
 
+        var (username, password) = CredentialResolver.ResolveDorisCredentials(sink);
         var maxAttempts = Math.Max(1, sink.MaxRetries + 1);
         Exception? lastError = null;
 
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            var baseUrl = endpoints[Interlocked.Increment(ref _endpointCursor) % endpoints.Length];
+            var baseUrl = writeEndpoints[Interlocked.Increment(ref _endpointCursor) % writeEndpoints.Length];
             var requestUrl = $"{baseUrl.TrimEnd('/')}/api/{Uri.EscapeDataString(sink.Database)}/{Uri.EscapeDataString(table.TargetTable)}/_stream_load";
 
             try
             {
                 using var response = await SendPutWithAuthRedirectAsync(
-                    requestUrl, sink, table, payload, label, compression, temporaryPartitionName, ct);
+                    requestUrl, username, password, table, payload, label, compression, temporaryPartitionName, ct);
 
                 var body = await response.Content.ReadAsStringAsync(ct);
                 if (!response.IsSuccessStatusCode)
@@ -90,10 +93,23 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
                 throw new InvalidOperationException(
                     $"Doris Stream Load failed (Status={result.Status}, Label={label}): {result.Message}");
             }
-            catch (Exception ex) when (attempt < maxAttempts && !ct.IsCancellationRequested)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
+                // On ambiguous timeout/transport failure, query Doris FE get_load_state before retrying.
+                if (feEndpoints.Length > 0 && IsAmbiguousTransportError(ex))
+                {
+                    var state = await TryQueryLoadStateAsync(feEndpoints[0], sink.Database, label, username, password, ct);
+                    if (IsFinalSuccessLoadState(state))
+                    {
+                        return new StreamLoadResult(label, state!, 0, 0, payload.Length, "Confirmed via get_load_state");
+                    }
+                }
+
                 lastError = ex;
-                await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), ct);
+                if (attempt < maxAttempts)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), ct);
+                }
             }
         }
 
@@ -121,7 +137,8 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
             var day = DateOnly.FromDateTime(reader.GetDateTime(0));
             var count = reader.GetInt64(1);
             decimal? checksum = reader.IsDBNull(2) ? null : reader.GetDecimal(2);
-            results.Add(new PartitionFingerprint(day, count, checksum));
+            long? hashSum = reader.IsDBNull(3) ? null : reader.GetInt64(3);
+            results.Add(new PartitionFingerprint(day, count, checksum, hashSum));
         }
 
         return results;
@@ -203,9 +220,69 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         }
     }
 
+    private async Task<string?> TryQueryLoadStateAsync(
+        string feBaseUrl,
+        string database,
+        string label,
+        string username,
+        string password,
+        CancellationToken ct)
+    {
+        try
+        {
+            var url = $"{feBaseUrl.TrimEnd('/')}/api/{Uri.EscapeDataString(database)}/get_load_state?label={Uri.EscapeDataString(label)}";
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            var authBytes = Encoding.UTF8.GetBytes($"{username}:{password}");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(authBytes));
+
+            using var resp = await _httpClient.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var json = await resp.Content.ReadAsStringAsync(ct);
+            return ParseLoadStateResponse(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string? ParseLoadStateResponse(string jsonBody)
+    {
+        using var doc = JsonDocument.Parse(jsonBody);
+        var root = doc.RootElement;
+        if (root.TryGetProperty("state", out var stateEl))
+        {
+            return stateEl.GetString();
+        }
+
+        if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.String)
+        {
+            return dataEl.GetString();
+        }
+
+        return null;
+    }
+
+    private static bool IsFinalSuccessLoadState(string? state)
+    {
+        return state is not null &&
+               (state.Equals("VISIBLE", StringComparison.OrdinalIgnoreCase) ||
+                state.Equals("COMMITTED", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsAmbiguousTransportError(Exception ex)
+    {
+        return ex is HttpRequestException or TaskCanceledException or IOException;
+    }
+
     private async Task<HttpResponseMessage> SendPutWithAuthRedirectAsync(
         string url,
-        DorisSinkConfig sink,
+        string username,
+        string password,
         TableSyncConfig table,
         ReadOnlyMemory<byte> payload,
         string label,
@@ -214,7 +291,7 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         CancellationToken ct)
     {
         using var initialRequest = BuildStreamLoadRequest(
-            url, sink, table, payload, label, compression, temporaryPartitionName);
+            url, username, password, table, payload, label, compression, temporaryPartitionName);
 
         var response = await _httpClient.SendAsync(initialRequest, HttpCompletionOption.ResponseContentRead, ct);
         if (response.StatusCode is HttpStatusCode.TemporaryRedirect or HttpStatusCode.Found or HttpStatusCode.MovedPermanently)
@@ -228,7 +305,7 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
                 : new Uri(new Uri(url), redirectUri).ToString();
 
             using var redirectedRequest = BuildStreamLoadRequest(
-                absoluteUrl, sink, table, payload, label, compression, temporaryPartitionName);
+                absoluteUrl, username, password, table, payload, label, compression, temporaryPartitionName);
             return await _httpClient.SendAsync(redirectedRequest, HttpCompletionOption.ResponseContentRead, ct);
         }
 
@@ -237,7 +314,8 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
 
     private static HttpRequestMessage BuildStreamLoadRequest(
         string url,
-        DorisSinkConfig sink,
+        string username,
+        string password,
         TableSyncConfig table,
         ReadOnlyMemory<byte> payload,
         string label,
@@ -245,7 +323,7 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         string? temporaryPartitionName)
     {
         var request = new HttpRequestMessage(HttpMethod.Put, url);
-        var authBytes = Encoding.UTF8.GetBytes($"{sink.Username}:{sink.Password}");
+        var authBytes = Encoding.UTF8.GetBytes($"{username}:{password}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(authBytes));
         request.Headers.ExpectContinue = true;
 
@@ -285,7 +363,6 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         DateOnly partitionDay,
         CancellationToken ct)
     {
-        var dayMarker = partitionDay.ToString("yyyy-MM-dd");
         var stmt = DorisSqlWriter.WriteShowPartitions(sink.Database, table.TargetTable);
 
         await using var conn = new MySqlConnection(BuildMySqlConnectionString(sink));
@@ -299,7 +376,7 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
         while (await reader.ReadAsync(ct))
         {
             var rangeText = reader.IsDBNull(rangeOrdinal) ? string.Empty : reader.GetString(rangeOrdinal);
-            if (rangeText.Contains(dayMarker, StringComparison.Ordinal))
+            if (DorisPartitionRangeParser.MatchesLowerBoundDay(rangeText, partitionDay))
             {
                 return reader.GetString(nameOrdinal);
             }
@@ -329,12 +406,13 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
 
     private static string BuildMySqlConnectionString(DorisSinkConfig sink)
     {
+        var (username, password) = CredentialResolver.ResolveDorisCredentials(sink);
         var builder = new MySqlConnectionStringBuilder
         {
             Server = sink.QueryHost,
             Port = (uint)sink.QueryPort,
-            UserID = sink.Username,
-            Password = sink.Password,
+            UserID = username,
+            Password = password,
             Database = sink.Database,
             AllowUserVariables = true,
             ConnectionTimeout = 30

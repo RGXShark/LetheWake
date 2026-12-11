@@ -127,4 +127,62 @@ public sealed class SqlTranslationTests
         Assert.Contains("AUTO PARTITION BY RANGE (date_trunc(`CREATE_TIME`, 'day')) ()", ddl);
         Assert.Contains("\"enable_unique_key_merge_on_write\" = \"true\"", ddl);
     }
+
+    [Fact]
+    public void DorisPartitionRangeParser_MatchesStrictLowerBoundOnly()
+    {
+        const string nov30Range = "[types: [DATETIMEV2]; keys: [2026-11-30 00:00:00]; ..types: [DATETIMEV2]; keys: [2026-12-01 00:00:00]; )";
+        const string dec01Range = "[types: [DATETIMEV2]; keys: [2026-12-01 00:00:00]; ..types: [DATETIMEV2]; keys: [2026-12-02 00:00:00]; )";
+
+        Assert.True(DorisPartitionRangeParser.MatchesLowerBoundDay(nov30Range, new DateOnly(2026, 11, 30)));
+        Assert.False(DorisPartitionRangeParser.MatchesLowerBoundDay(nov30Range, new DateOnly(2026, 12, 1)));
+        Assert.True(DorisPartitionRangeParser.MatchesLowerBoundDay(dec01Range, new DateOnly(2026, 12, 1)));
+        Assert.False(DorisPartitionRangeParser.MatchesLowerBoundDay(dec01Range, new DateOnly(2026, 12, 2)));
+    }
+
+    [Fact]
+    public void CrossDbMd5HashChecksum_GeneratedConsistentlyAcrossOracleMySqlAndDoris()
+    {
+        var table = new TableSyncConfig
+        {
+            Name = "status_only",
+            SourceTable = "WORK_ORDER",
+            TargetTable = "ods_mes_work_order",
+            PartitionColumn = "CREATE_TIME",
+            ChecksumColumns = ["ORDER_ID", "STATUS"]
+        };
+
+        var from = new DateOnly(2026, 12, 1);
+        var to = new DateOnly(2026, 12, 7);
+
+        var oracleStmt = OracleSqlWriter.WritePartitionFingerprintsQuery(table, from, to);
+        var mysqlStmt = MySqlSqlWriter.WritePartitionFingerprintsQuery(table, from, to);
+        var dorisStmt = DorisSqlWriter.WritePartitionFingerprintsQuery("ods_mfg", table, from, to);
+
+        Assert.Contains("STANDARD_HASH(", oracleStmt.Sql);
+        Assert.Contains("'MD5'", oracleStmt.Sql);
+        Assert.Contains("CONV(SUBSTR(MD5(CONCAT_WS('|'", mysqlStmt.Sql);
+        Assert.Contains("CONV(SUBSTR(MD5(CONCAT_WS('|'", dorisStmt.Sql);
+    }
+
+    [Fact]
+    public void OracleSqlWriter_BoundedMlogQuery_RespectsMaxRows()
+    {
+        var table = new TableSyncConfig
+        {
+            Name = "mes_work_order",
+            SourceSchema = "MES",
+            SourceTable = "WORK_ORDER",
+            TargetTable = "ods_mes_work_order",
+            Columns = ["ORDER_ID", "STATUS"],
+            PrimaryKeys = ["ORDER_ID"]
+        };
+
+        var stmt = OracleSqlWriter.WriteSelect(
+            table, new OracleMlogSinceSplit("m0", "MLOG$_WORK_ORDER", ["ORDER_ID"], 100L, MaxRows: 5000));
+
+        Assert.Contains("WHERE ROWNUM <= :max_rows", stmt.Sql);
+        Assert.Equal(2, stmt.Parameters.Count);
+        Assert.Equal(5000, stmt.Parameters[1].Value);
+    }
 }

@@ -12,6 +12,8 @@
     <ProjectReference Include="..\..\src\LetheWake.Contracts\LetheWake.Contracts.csproj" />
     <ProjectReference Include="..\..\src\LetheWake.Core\LetheWake.Core.csproj" />
     <ProjectReference Include="..\..\src\Adapters\LetheWake.Sink.Doris\LetheWake.Sink.Doris.csproj" />
+    <ProjectReference Include="..\..\src\Adapters\LetheWake.Sources.MySql\LetheWake.Sources.MySql.csproj" />
     <ProjectReference Include="..\..\src\Adapters\LetheWake.Storage.Sqlite\LetheWake.Storage.Sqlite.csproj" />
+    <ProjectReference Include="..\..\src\LetheWake.Host.Web\LetheWake.Host.Web.csproj" />
   </ItemGroup>
 </Project>

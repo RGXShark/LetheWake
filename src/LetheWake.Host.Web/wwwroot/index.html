@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LetheWake Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1 id="title">LetheWake</h1>
+      <p id="subtitle" class="muted"></p>
+    </div>
+    <div class="controls">
+      <span id="targets-badge" class="badge"></span>
+      <select id="lang-select" aria-label="Language">
+        <option value="zh-CN">中文 (zh-CN)</option>
+        <option value="en-US">English (en-US)</option>
+      </select>
+      <button id="btn-refresh" class="btn primary"></button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpis">
+      <div class="card"><div class="kpi-label" data-i18n="web.kpi.tables"></div><div class="kpi-value" id="kpi-tables">-</div></div>
+      <div class="card"><div class="kpi-label" data-i18n="web.kpi.synced_rows"></div><div class="kpi-value" id="kpi-rows">-</div></div>
+      <div class="card"><div class="kpi-label" data-i18n="web.kpi.mismatches"></div><div class="kpi-value warn" id="kpi-mismatches">-</div></div>
+      <div class="card"><div class="kpi-label" data-i18n="web.kpi.healed"></div><div class="kpi-value ok" id="kpi-healed">-</div></div>
+    </section>
+
+    <section class="panel">
+      <h2 data-i18n="web.section.tables"></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="web.col.table"></th>
+              <th data-i18n="web.col.route"></th>
+              <th data-i18n="web.col.strategy"></th>
+              <th data-i18n="web.col.watermark"></th>
+              <th data-i18n="web.col.actions"></th>
+            </tr>
+          </thead>
+          <tbody id="tables-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="panel">
+        <h2 data-i18n="web.section.sync_history"></h2>
+        <div id="sync-history" class="history-list"></div>
+      </div>
+      <div class="panel">
+        <h2 data-i18n="web.section.inspect_history"></h2>
+        <div id="inspect-history" class="history-list"></div>
+      </div>
+    </section>
+
+    <section id="output-panel" class="panel hidden">
+      <div class="output-header">
+        <h3 id="output-title">Output</h3>
+        <button id="btn-close-output" class="btn">×</button>
+      </div>
+      <pre id="output-pre"></pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

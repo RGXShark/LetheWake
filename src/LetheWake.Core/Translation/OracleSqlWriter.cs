@@ -175,6 +175,20 @@ public static class OracleSqlWriter
             [new SqlParam("owner_name", validOwner), new SqlParam("table_name", validTable)]);
     }
 
+    public static SqlStatement WriteTimeBoundsQuery(TableSyncConfig table, string timeColumn)
+    {
+        var qualifiedTable = FormatObject(table.SourceSchema, table.SourceTable);
+        var col = NameGuard.QuoteDouble(timeColumn, "partition column");
+        return new SqlStatement($"SELECT MIN({col}), MAX({col}) FROM {qualifiedTable}", []);
+    }
+
+    public static SqlStatement WritePrimaryKeyBoundsQuery(TableSyncConfig table, string pkColumn)
+    {
+        var qualifiedTable = FormatObject(table.SourceSchema, table.SourceTable);
+        var pk = NameGuard.QuoteDouble(pkColumn, "primary key");
+        return new SqlStatement($"SELECT MIN({pk}), MAX({pk}) FROM {qualifiedTable}", []);
+    }
+
     public static SqlStatement WritePartitionFingerprintsQuery(TableSyncConfig table, DateOnly fromDay, DateOnly toDay)
     {
         if (string.IsNullOrWhiteSpace(table.PartitionColumn))
@@ -187,9 +201,10 @@ public static class OracleSqlWriter
         var checksumExpr = string.IsNullOrWhiteSpace(table.ChecksumNumericColumn)
             ? "NULL"
             : $"SUM({NameGuard.QuoteDouble(table.ChecksumNumericColumn, "checksum column")})";
+        var hashExpr = BuildMd5HashSumExpr(table.ChecksumColumns);
 
         var sql = $"""
-            SELECT TRUNC({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum
+            SELECT TRUNC({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum, {hashExpr} AS hash_sum
             FROM {qualifiedTable}
             WHERE {partCol} >= :from_ts AND {partCol} < :to_ts
             GROUP BY TRUNC({partCol})
@@ -268,7 +283,7 @@ public static class OracleSqlWriter
             return pkSet.Contains(col) ? $"COALESCE(b.{q}, c.{q}) AS {q}" : $"b.{q}";
         }));
 
-        var sql = $"""
+        var innerSql = $"""
             WITH latest_changes AS (
                 SELECT {pkList}, DMLTYPE$$, SEQUENCE$$,
                        ROW_NUMBER() OVER (PARTITION BY {pkList} ORDER BY SEQUENCE$$ DESC) AS rn
@@ -282,7 +297,27 @@ public static class OracleSqlWriter
             ORDER BY c.SEQUENCE$$
             """;
 
-        return new SqlStatement(sql, [new SqlParam("last_seq", mlog.LastSequenceExclusive)]);
+        if (mlog.MaxRows is > 0)
+        {
+            var boundedSql = $"SELECT * FROM ({innerSql}) WHERE ROWNUM <= :max_rows";
+            return new SqlStatement(
+                boundedSql,
+                [new SqlParam("last_seq", mlog.LastSequenceExclusive), new SqlParam("max_rows", mlog.MaxRows.Value)]);
+        }
+
+        return new SqlStatement(innerSql, [new SqlParam("last_seq", mlog.LastSequenceExclusive)]);
+    }
+
+    private static string BuildMd5HashSumExpr(IReadOnlyList<string> columns)
+    {
+        if (columns.Count == 0)
+        {
+            return "NULL";
+        }
+
+        var parts = columns.Select(c => $"NVL(TO_CHAR({NameGuard.QuoteDouble(c, "checksum column")}), '')");
+        var concat = string.Join(" || '|' || ", parts);
+        return $"SUM(TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH({concat}, 'MD5')), 1, 8), 'XXXXXXXX'))";
     }
 
     private static string FormatObject(string? schema, string name)

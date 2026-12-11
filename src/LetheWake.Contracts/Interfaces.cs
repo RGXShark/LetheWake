@@ -113,15 +113,26 @@ public interface IStateStore
 
     Task<SyncWatermark?> GetWatermarkAsync(string projectName, string tableName, CancellationToken ct);
 
+    Task<IReadOnlyList<StoredWatermarkEntry>> GetAllWatermarksAsync(string projectName, CancellationToken ct);
+
     Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct);
 
     Task SaveSyncReportAsync(SyncRunReport report, CancellationToken ct);
 
     Task SaveInspectionReportAsync(InspectionReport report, CancellationToken ct);
+
+    Task<IReadOnlyList<SyncRunReport>> GetRecentSyncReportsAsync(string? tableName, int limit, CancellationToken ct);
+
+    Task<IReadOnlyList<InspectionReport>> GetRecentInspectionReportsAsync(string? tableName, int limit, CancellationToken ct);
+}
+
+public interface IAlertNotifier
+{
+    Task SendAsync(AlertConfig config, AlertNotification notification, CancellationToken ct);
 }
 
 /// <summary>
-/// Primary control-plane contract for standalone CLI/daemon execution or external host integration.
+/// Primary control-plane contract for standalone CLI/daemon, Web console, or external host integration.
 /// </summary>
 public interface ISyncEngineService
 {
@@ -146,6 +157,15 @@ public interface ISyncEngineService
         LetheWakeConfig config,
         TableSyncConfig table,
         bool? autoHealOverride,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Atomically rebuilds a single daily partition in Doris using a temporary partition swap.
+    /// </summary>
+    Task<SyncRunReport> RebuildPartitionAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        DateOnly partitionDay,
         CancellationToken ct);
 
     Task RefreshMaterializedViewsAsync(
