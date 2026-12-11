@@ -15,8 +15,6 @@ using LetheWake.Core.Translation;
 using LetheWake.Host.Web;
 using LetheWake.Sink.Doris;
 using LetheWake.Storage.Sqlite;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Xunit;
 using Xunit.Abstractions;
@@ -28,7 +26,7 @@ namespace LetheWake.Tests;
 /// - Real SQLite-backed synthetic MES source database (base table + MLOG$_ table)
 /// - Real loopback HTTP Doris FE (307 redirect + get_load_state) & BE (Zstd Stream Load + Unique Key MoW + temp partition atomic swap)
 /// - Real loopback Webhook Alert receiver
-/// - Real ASP.NET Core LetheWake.Host.Web REST API + bilingual UI
+/// - Real ASP.NET Core LetheWake.Host.Web REST API + redacted config + tasks + logs + watchdog endpoints
 /// </summary>
 public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
 {
@@ -187,14 +185,17 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             Assert.True(cleanInspect.Succeeded);
             Assert.Empty(cleanInspect.Mismatches);
 
-            // 6. [L4] Spin up real ASP.NET Core LetheWake.Host.Web on ephemeral loopback port and verify REST API + i18n
+            // 6. [L4] Spin up real ASP.NET Core LetheWake.Host.Web on ephemeral loopback port and verify full ops API
             sw.Restart();
             var webApp = LetheWakeWebApp.Create(
                 ["--urls", "http://127.0.0.1:0"],
                 config,
                 engine,
                 stateStore,
-                ["Oracle", "MySql"]);
+                ["Oracle", "MySql"],
+                [sourceDb],
+                hybridDorisSink,
+                webhookNotifier);
             await webApp.StartAsync();
             var webStartMs = sw.Elapsed.TotalMilliseconds;
             try
@@ -207,6 +208,15 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 Assert.Equal("synthetic-mes", overview.GetProperty("projectName").GetString());
                 Assert.Equal(1, overview.GetProperty("tableCount").GetInt32());
                 Assert.True(overview.GetProperty("recentLoadedRows").GetInt64() >= totalSeedRows);
+                Assert.True(overview.TryGetProperty("daemon", out _));
+
+                var sanitized = await http.GetStringAsync("/api/config/sanitized");
+                Assert.DoesNotContain("synth_password", sanitized, StringComparison.Ordinal);
+
+                var checkResp = await http.PostAsync("/api/check", null);
+                checkResp.EnsureSuccessStatusCode();
+                var checkJson = await checkResp.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.True(checkJson.GetProperty("items").GetArrayLength() >= 2);
 
                 var zhCatalog = await http.GetFromJsonAsync<JsonElement>("/api/i18n/zh-CN");
                 Assert.Equal("zh-CN", zhCatalog.GetProperty("language").GetString());
@@ -219,11 +229,16 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 var previewResp = await http.GetFromJsonAsync<JsonElement>("/api/tables/mes_work_order/preview?limit=5");
                 Assert.Equal(5, previewResp.GetProperty("rows").GetArrayLength());
 
-                // One-click single-partition heal endpoint
                 var healResp = await http.PostAsync($"/api/tables/mes_work_order/heal-partition/{today:yyyy-MM-dd}", null);
                 healResp.EnsureSuccessStatusCode();
                 var healJson = await healResp.Content.ReadFromJsonAsync<JsonElement>();
                 Assert.True(healJson.GetProperty("succeeded").GetBoolean());
+
+                var wdCheck = await http.PostAsync("/api/watchdog/check", null);
+                wdCheck.EnsureSuccessStatusCode();
+
+                var testAlert = await http.PostAsync("/api/alerts/test", null);
+                testAlert.EnsureSuccessStatusCode();
 
                 var history = await http.GetFromJsonAsync<JsonElement>("/api/history/sync?limit=10");
                 Assert.True(history.GetArrayLength() >= 3);

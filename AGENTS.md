@@ -23,7 +23,7 @@ lethewake/
 │   ├── LetheWake.Contracts/               # Zero-dependency contracts, typed SplitSpec AST, DTOs
 │   ├── LetheWake.Core/                    # Streaming Channel engine, DorisRowEncoder, Localization, Notifications, Translation/*SqlWriter
 │   ├── LetheWake.Host.Cli/                # Standalone CLI & daemon host (`lethewake`), target-gated packaging
-│   ├── LetheWake.Host.Web/                # Bilingual Web Operations Console (`lethewake-web`), target-gated packaging
+│   ├── LetheWake.Host.Web/                # Modern bilingual Web Operations Console (`lethewake-web`), target-gated packaging
 │   ├── LetheWake.Host.Watchdog/           # Decoupled out-of-process watchdog & crash notifier (`lethewake-watchdog`, zero DB adapters)
 │   └── Adapters/                          # Independently target-packaged database/storage adapters
 │       ├── LetheWake.Sources.Oracle/      # Pure-managed Oracle adapter (Oracle.ManagedDataAccess.Core)

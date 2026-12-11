@@ -49,7 +49,7 @@
 | **定时巡检与原子自愈**      | 按天分区比对 `COUNT(*)`、数值列 `SUM()` 及**跨 Oracle/MySQL/Doris 一致的 MD5-32bit 哈希和**；发现手工 SQL 改数或物理删除后，自动在 Doris 建临时分区重抽并执行 `REPLACE PARTITION` 原子替换（零查询中断、彻底清僵尸行）  |
 | **生产级安全与防呆**       | 跨进程表级互斥锁（防并发踩踏 `target_busy`）、SHA-256 Schema 指纹漂移拦截（`source_schema_changed`）、Stream Load 超时 `get_load_state` 终态核实、凭据外置环境变量、企微/钉钉/飞书 Webhook 告警、滚动文件日志    |
 | **零手写 SQL 架构**     | 全仓强类型 `SplitSpec` AST + `NameGuard` 白名单 + 唯一 `Translation/*SqlWriter` 翻译点，所有架构边界由 `ArchitectureTests` 自动锁死                                               |
-| **原生多语言 & 双语 Web** | 内置 `zh-CN` / `en-US` 双语目录（`LocalizationTests` 保证 100% 键对齐），自带轻量化双语 Web 运维控制台（`LetheWake.Host.Web`）                                                       |
+| **原生多语言 & 现代 Web 台** | 内置 `zh-CN` / `en-US` 双语目录（`LocalizationTests` 保证 100% 键对齐），自带零外部 CDN 依赖的企业级 Web 运维控制台（`lethewake-web`，浅色/深色一键切换、全功能可视化操作与后台任务取消） |
 | **按 Target 裁剪打包**  | 通过 `-p:LetheWakeTargets=oracle+doris` / `mysql+doris` / `all` 按需编译适配器，不含多余驱动 DLL                                                                         |
 
 ---
@@ -75,7 +75,7 @@ lethewake/
 │   ├── LetheWake.Contracts/                 # 零依赖契约、强类型 SplitSpec AST 与 DTO
 │   ├── LetheWake.Core/                      # 流式管道、DorisRowEncoder、Heartbeat/WatchdogEvaluator、Localization、Notifications
 │   ├── LetheWake.Host.Cli/                  # 独立 CLI 与常驻守护进程（lethewake）
-│   ├── LetheWake.Host.Web/                  # 双语 Web 运维控制台与 REST API（lethewake-web）
+│   ├── LetheWake.Host.Web/                  # 零 CDN 依赖的企业级双语 Web 运维控制台（lethewake-web）
 │   ├── LetheWake.Host.Watchdog/             # 完全解耦的独立看门狗进程（lethewake-watchdog，零数据库驱动依赖）
 │   └── Adapters/                            # 按 target 独立可裁剪打包的适配器
 │       ├── LetheWake.Sources.Oracle/
@@ -133,7 +133,7 @@ dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained t
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
   -p:LetheWakeTargets=all -o artifacts/linux-x64-cli
 
-# ② 双语 Web 运维控制台（全量，约 54.6 MB）
+# ② 双语 Web 运维控制台（全量，内置浅色/深色主题与全功能管理）
 dotnet publish src/LetheWake.Host.Web -c Release -r linux-x64 --self-contained true `
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
   -p:LetheWakeTargets=all -o artifacts/linux-x64-web
@@ -172,12 +172,10 @@ dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained t
 sudo mkdir -p /opt/lethewake /etc/lethewake /var/lib/lethewake /var/log/lethewake
 ```
 
-将 `artifacts/linux-x64-cli/*`（以及如需 Web 控制台，将 `artifacts/linux-x64-web/*`）上传到 `/opt/lethewake/`，并赋执行权限：
+将 `artifacts/linux-x64-cli/*`、`artifacts/linux-x64-watchdog/*`（以及 `artifacts/linux-x64-web/*`）上传到 `/opt/lethewake/`，并赋执行权限：
 
 ```bash
-chmod +x /opt/lethewake/lethewake
-# 如部署了 Web 控制台：
-chmod +x /opt/lethewake/lethewake-web
+chmod +x /opt/lethewake/lethewake /opt/lethewake/lethewake-watchdog /opt/lethewake/lethewake-web
 ```
 
 ### 第 2 步：配置凭据（推荐环境变量隔离，不明文落盘密码）
@@ -323,22 +321,23 @@ sudo journalctl -u lethewake -f
 - **进程外崩溃瞬报**：`lethewake.service` 异常退出超过重试上限后由 `systemd` 自动拉起 `lethewake-notify@lethewake.service`，抓取 `journalctl` 最后 30 行并调用 `lethewake-watchdog notify-crash` 推送。
 - **进程外持续复报与恢复通知**：`lethewake-watchdog.timer` 每分钟独立检查心跳文件与 PID 存活状态；一旦主进程死亡、假死或连续失败，按 `Watchdog.RepeatAlertIntervalSeconds`（默认 600 秒）持续复报，恢复后自动推送恢复通知；健康时可选 Ping 外部 `DeadMansSwitchUrlEnv` 防整机断网。
 
-### 第 5 步：部署双语 Web 运维控制台（可选）
+### 第 5 步：部署双语 Web 运维控制台（`lethewake-web`）
 
-Web 控制台与守护进程共享同一份 `/etc/lethewake/lethewake.json` 和 `/var/lib/lethewake/lethewake.state.db`（因有表级互斥锁，页面手工触发补数时不会和后台守护进程冲突）：
+Web 控制台与守护进程共享配置、SQLite 状态库、心跳文件和日志目录（通过表级文件互斥锁安全防冲突），零外部 CDN 依赖（断网内网开箱即用）：
 
 ```bash
 set -a && source /etc/lethewake/secrets.env && set +a
 /opt/lethewake/lethewake-web --config /etc/lethewake/lethewake.json --urls http://0.0.0.0:5080
 ```
 
-打开浏览器访问 `http://<server-ip>:5080/`，支持：
+打开浏览器访问 `http://<server-ip>:5080/`，涵盖 5 大功能页：
+- **运行总览**：主守护进程实时心跳/看门狗状态灯、一键检测 Oracle/MySQL/Doris 连通性与延迟、一键发送测试告警、核心 KPI 与 4 步上线引导；
+- **同步管道**：按源库/关键词搜索、全库批量增量/只读巡检、可视化表单**新增/编辑/删除同步表**（原子写回配置）、分层操作菜单（增量、巡检自愈、只读巡检、单分区日期选择器补数、手动刷新下游物化视图、一键复制/下载 Doris DDL、表格化样本预览、带二次确认的全量同步）；
+- **同步与巡检历史**：按表和失败状态筛选，点击行滑出详情抽屉查看完整报错与逐分区差异明细（支持在差异分区旁一键补数）；
+- **实时日志与看门狗**：切换查看主进程/看门狗/Web 日志、按 ERROR 过滤与关键词搜索、立即执行 Watchdog 检查；
+- **后台任务中心 & 系统配置**：右上角实时查看执行中任务并支持**中途取消**；系统配置页脱敏展示全部源库/Doris/告警/看门狗配置（绝不回显明文密码）。
 
-- 右上角实时切换 **中文 (`zh-CN`) / English (`en-US`)**；
-- 查看概览 KPI、各表同步水位、同步/巡检历史；
-- 一键查看 Doris DDL、样本预览、手工触发全量/增量/巡检自愈、以及**单分区一键原子补数**。
-
-> **安全建议**：Web 控制台定位为内网运维工具，生产环境建议仅监听 `127.0.0.1:5080`，并在前侧通过 Nginx 挂载内网鉴权或 HTTPS 访问。
+> **安全建议**：生产环境建议仅监听 `127.0.0.1:5080`，并在前侧通过 Nginx 挂载内网鉴权或 HTTPS 访问。
 
 ---
 
@@ -356,9 +355,9 @@ set -a && source /etc/lethewake/secrets.env && set +a
 
 ---
 
-## 八、CLI 命令、REST API 与退出码速查
+## 八、CLI、Watchdog 与 Web API 速查
 
-### CLI 命令
+### CLI 命令（`lethewake`）
 
 ```text
 lethewake check     --config <路径> [--lang zh-CN|en-US]
@@ -372,21 +371,27 @@ lethewake daemon    --config <路径> [--table <表名>] [--interval-seconds 60]
 
 **标准退出码**：`0` 成功 · `1` 执行失败 · `2` 参数或配置错误 · `130` Ctrl+C 取消。
 
-### Web REST API
+### 独立看门狗命令（`lethewake-watchdog`）
 
-| 接口                                                    | 说明                          |
-| ----------------------------------------------------- | --------------------------- |
-| `GET /api/overview`                                   | 概览统计、编译目标与近期写入/差异汇总         |
-| `GET /api/tables`                                     | 表清单、同步策略与最新水位               |
-| `GET /api/history/sync?table=&limit=50`               | 近期同步批次历史                    |
-| `GET /api/history/inspect?table=&limit=50`            | 近期巡检差异与自愈记录                 |
-| `GET /api/i18n/{lang}`                                | 获取双语前端词典（`zh-CN` / `en-US`） |
-| `GET /api/tables/{name}/describe`                     | 探测源表列结构、指纹与 Doris 4.x DDL   |
-| `GET /api/tables/{name}/preview?limit=20`             | 抽样预览原始行与编码结果                |
-| `POST /api/tables/{name}/sync-full`                   | 触发全量同步                      |
-| `POST /api/tables/{name}/sync-inc`                    | 触发增量同步                      |
-| `POST /api/tables/{name}/inspect?heal=true`           | 触发巡检（可选自动自愈）                |
-| `POST /api/tables/{name}/heal-partition/{yyyy-MM-dd}` | 单分区一键原子重刷替换                 |
+```text
+lethewake-watchdog check        --config <路径> [--lang zh-CN|en-US]
+lethewake-watchdog daemon       --config <路径> [--interval-seconds 60] [--lang zh-CN|en-US]
+lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--reason <原因>] [--log-tail-lines 30]
+```
+
+### Web 控制台核心 REST API
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/overview` | 运行总览 KPI、编译目标与主守护进程心跳/看门狗状态 |
+| `GET /api/config/sanitized` | 脱敏系统配置（隐藏一切明文密码） |
+| `POST /api/check` | 实时检测全部源库与 Doris 连通性及延迟 |
+| `GET/POST/PUT/DELETE /api/tables` | 同步表清单查询与可视化增删改（原子写回 JSON） |
+| `GET /api/tables/{name}/describe` · `preview` | 探测列映射/指纹/Doris DDL 与表格化样本预览 |
+| `POST /api/tasks/run` · `GET /api/tasks` · `POST /api/tasks/{id}/cancel` | 启动可取消的后台同步/巡检/单分区补数/刷新 MV 任务 |
+| `GET /api/history/sync` · `inspect` | 同步历史与巡检差异记录（支持按表与失败过滤） |
+| `GET /api/logs` | 在线查看主进程 / 看门狗 / Web 日志（支持级别与关键词过滤） |
+| `POST /api/watchdog/check` · `POST /api/alerts/test` | 执行 Watchdog 状态自检与发送测试 Webhook 告警 |
 
 ---
 

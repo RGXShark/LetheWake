@@ -90,7 +90,8 @@ public sealed partial class ArchitectureTests
             Path.Combine(repoRoot, "src", "Adapters", "LetheWake.Sources.MySql"),
             Path.Combine(repoRoot, "src", "Adapters", "LetheWake.Sink.Doris"),
             Path.Combine(repoRoot, "src", "LetheWake.Host.Cli"),
-            Path.Combine(repoRoot, "src", "LetheWake.Host.Web")
+            Path.Combine(repoRoot, "src", "LetheWake.Host.Web"),
+            Path.Combine(repoRoot, "src", "LetheWake.Host.Watchdog")
         };
 
         var violations = new List<string>();
