@@ -131,6 +131,21 @@ public interface IAlertNotifier
     Task SendAsync(AlertConfig config, AlertNotification notification, CancellationToken ct);
 }
 
+public interface IDiagnosticLog
+{
+    void Info(string message);
+    void Error(string message, Exception? exception = null);
+}
+
+/// <summary>
+/// Decoupled liveness boundary between the sync daemon (writer) and the out-of-process watchdog (reader).
+/// </summary>
+public interface IHeartbeatStore
+{
+    Task WriteAsync(DaemonHeartbeat heartbeat, CancellationToken ct);
+    Task<DaemonHeartbeat?> TryReadAsync(CancellationToken ct);
+}
+
 /// <summary>
 /// Primary control-plane contract for standalone CLI/daemon, Web console, or external host integration.
 /// </summary>

@@ -82,7 +82,13 @@ internal static class Program
 
         using var alertNotifier = new WebhookAlertNotifier();
         var fileLogger = new RollingFileLogger(config.Logging);
-        var engine = new SyncEngineService(adapters, dorisSink, stateStore, alertNotifier);
+        var engine = new SyncEngineService(adapters, dorisSink, stateStore, alertNotifier, fileLogger);
+        var heartbeatStore = new HeartbeatFileStore(HeartbeatFileStore.ResolveHeartbeatPath(config));
+
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            fileLogger.Error("AppDomain unhandled fatal exception.", e.ExceptionObject as Exception);
+        };
 
         var targets = SelectTables(config, tableFilter);
         if (command != "check" && targets.Count == 0)
@@ -101,7 +107,7 @@ internal static class Program
                 "sync-full" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Full, cts.Token),
                 "sync-inc" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Incremental, cts.Token),
                 "inspect" => await RunInspectAsync(lang, engine, fileLogger, config, targets, HasFlag(args, "--heal") ? true : HasFlag(args, "--no-heal") ? false : null, cts.Token),
-                "daemon" => await RunDaemonAsync(lang, engine, fileLogger, config, targets, GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
+                "daemon" => await RunDaemonAsync(lang, engine, fileLogger, heartbeatStore, config, targets, GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
                 _ => UnknownCommand(lang, command)
             };
         }
@@ -109,6 +115,12 @@ internal static class Program
         {
             Console.Error.WriteLine(Messages.Get(lang, "cli.cancelled"));
             return 130;
+        }
+        catch (Exception ex)
+        {
+            fileLogger.Error($"Unhandled fatal exception while executing command '{command}'.", ex);
+            Console.Error.WriteLine(Messages.Format(lang, "cli.fatal_error", ex.Message));
+            return 1;
         }
     }
 
@@ -362,42 +374,109 @@ internal static class Program
         AppLanguage lang,
         ISyncEngineService engine,
         RollingFileLogger logger,
+        IHeartbeatStore heartbeatStore,
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         int incIntervalSeconds,
         int inspectIntervalMinutes,
         CancellationToken ct)
     {
-        var startMsg = Messages.Format(lang, "daemon.started", tables.Count, incIntervalSeconds, inspectIntervalMinutes);
+        var effectiveInterval = Math.Max(5, incIntervalSeconds);
+        var startedAt = DateTimeOffset.UtcNow;
+        long cycleCount = 0;
+        var consecutiveFailures = 0;
+        string? lastError = null;
+
+        var startMsg = Messages.Format(lang, "daemon.started", tables.Count, effectiveInterval, inspectIntervalMinutes);
         Console.WriteLine(startMsg);
         logger.Info(startMsg);
 
+        await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Running", cycleCount, consecutiveFailures, lastError, effectiveInterval, ct);
+
         var nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            await RunSyncAsync(lang, engine, logger, config, tables, SyncMode.Incremental, ct);
+            while (!ct.IsCancellationRequested)
+            {
+                var syncRc = await RunSyncAsync(lang, engine, logger, config, tables, SyncMode.Incremental, ct);
+                var inspectRc = 0;
 
-            if (DateTimeOffset.UtcNow >= nextInspectAt)
-            {
-                await RunInspectAsync(lang, engine, logger, config, tables, autoHealOverride: null, ct);
-                nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
+                if (DateTimeOffset.UtcNow >= nextInspectAt)
+                {
+                    inspectRc = await RunInspectAsync(lang, engine, logger, config, tables, autoHealOverride: null, ct);
+                    nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
+                }
+
+                cycleCount++;
+                if (syncRc == 0 && inspectRc == 0)
+                {
+                    consecutiveFailures = 0;
+                    lastError = null;
+                }
+                else
+                {
+                    consecutiveFailures++;
+                    lastError = $"cycle_failed(syncRc={syncRc}, inspectRc={inspectRc})";
+                }
+
+                await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Running", cycleCount, consecutiveFailures, lastError, effectiveInterval, ct);
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(effectiveInterval), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
             }
 
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(Math.Max(5, incIntervalSeconds)), ct);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+            await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Stopped", cycleCount, consecutiveFailures, lastError, effectiveInterval, CancellationToken.None);
+
+            var stopMsg = Messages.Get(lang, "daemon.stopped");
+            Console.WriteLine(stopMsg);
+            logger.Info(stopMsg);
+            return 0;
         }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Crashed", cycleCount, consecutiveFailures + 1, ex.Message, effectiveInterval, CancellationToken.None);
+            throw;
+        }
+    }
 
-        var stopMsg = Messages.Get(lang, "daemon.stopped");
-        Console.WriteLine(stopMsg);
-        logger.Info(stopMsg);
-        return 0;
+    private static async Task TryWriteHeartbeatAsync(
+        IHeartbeatStore heartbeatStore,
+        RollingFileLogger logger,
+        string projectName,
+        DateTimeOffset startedAt,
+        string state,
+        long cycleCount,
+        int consecutiveFailures,
+        string? lastError,
+        int intervalSeconds,
+        CancellationToken ct)
+    {
+        try
+        {
+            var beat = new DaemonHeartbeat(
+                ProjectName: projectName,
+                ProcessId: Environment.ProcessId,
+                MachineName: Environment.MachineName,
+                StartedAtUtc: startedAt,
+                LastBeatUtc: DateTimeOffset.UtcNow,
+                State: state,
+                CycleCount: cycleCount,
+                ConsecutiveFailures: consecutiveFailures,
+                LastError: lastError,
+                IntervalSeconds: intervalSeconds);
+            await heartbeatStore.WriteAsync(beat, ct);
+        }
+        catch (Exception ex)
+        {
+            logger.Error("Failed to write daemon heartbeat snapshot.", ex);
+        }
     }
 
     private static List<TableSyncConfig> SelectTables(LetheWakeConfig config, string? tableFilter)

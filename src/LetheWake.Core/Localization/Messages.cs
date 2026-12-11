@@ -37,6 +37,7 @@ public static class Messages
         ["cli.config_invalid"] = "无法解析 LetheWake 配置文件。",
         ["cli.no_tables"] = "[LetheWake] 未匹配到任何表配置 (筛选='{0}')。",
         ["cli.cancelled"] = "[LetheWake] 操作已取消。",
+        ["cli.fatal_error"] = "[LetheWake] 发生未处理致命异常: {0}",
 
         ["check.source_missing_adapter"] = "[失败] 源端 '{0}' ({1}): 当前 target 发行包未包含该数据库适配器。",
         ["check.source_ok"] = "[正常] 源端 '{0}' ({1}) 连通成功。",
@@ -73,6 +74,30 @@ public static class Messages
         ["alert.sync_failed.body"] = "模式={0} | 错误={1}",
         ["alert.inspect_mismatch.title"] = "LetheWake 巡检发现分区差异: {0}",
         ["alert.inspect_mismatch.body"] = "区间={0}..{1} | 差异分区={2} | 已自愈={3}",
+        ["alert.inspect_failed.title"] = "LetheWake 巡检执行失败: {0}",
+        ["alert.inspect_failed.body"] = "错误={0}",
+        ["alert.watchdog_unhealthy.title"] = "LetheWake 主进程异常告警 [{0}] (第 {1} 次)",
+        ["alert.watchdog_unhealthy.body"] = "状态={0} | 详情={1} | 首次发现={2}",
+        ["alert.watchdog_recovered.title"] = "LetheWake 主进程已恢复正常 [{0}]",
+        ["alert.watchdog_recovered.body"] = "详情={0}",
+        ["alert.watchdog_crash.title"] = "LetheWake 主进程崩溃退出 [{0}]",
+        ["alert.watchdog_crash.body"] = "服务={0} | 原因={1}\n近期日志:\n{2}",
+
+        ["watchdog.banner"] = "LetheWake Watchdog - 独立进程外看门狗与崩溃告警模块",
+        ["watchdog.usage"] = """
+            用法:
+              lethewake-watchdog check        --config <路径> [--lang zh-CN|en-US]
+              lethewake-watchdog daemon       --config <路径> [--interval-seconds 60] [--lang zh-CN|en-US]
+              lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--reason <原因>] [--log-tail-lines 30] [--lang zh-CN|en-US]
+
+            退出码: 0 = 健康/已通知, 1 = 主进程异常, 2 = 参数或配置错误, 130 = 已取消
+            """,
+        ["watchdog.ok"] = "[Watchdog 正常] {0}",
+        ["watchdog.unhealthy"] = "[Watchdog 告警] 状态={0} | 第{1}次通知={2} | {3}",
+        ["watchdog.recovered"] = "[Watchdog 恢复] 主进程已恢复正常: {0}",
+        ["watchdog.daemon_started"] = "[Watchdog] 独立看门狗已启动: 巡检周期={0}秒, 复报间隔={1}秒, 心跳文件={2}",
+        ["watchdog.daemon_stopped"] = "[Watchdog] 独立看门狗已优雅退出。",
+        ["watchdog.crash_sent"] = "[Watchdog] 已发送主进程崩溃告警 (服务={0})。",
 
         ["web.title"] = "LetheWake 运维控制台",
         ["web.subtitle"] = "零 JVM 高速数据摆渡 · 分区巡检与原子自愈",
@@ -126,6 +151,7 @@ public static class Messages
         ["cli.config_invalid"] = "Failed to deserialize LetheWake configuration.",
         ["cli.no_tables"] = "[LetheWake] No matching tables found (filter='{0}').",
         ["cli.cancelled"] = "[LetheWake] Operation cancelled.",
+        ["cli.fatal_error"] = "[LetheWake] Unhandled fatal error: {0}",
 
         ["check.source_missing_adapter"] = "[FAIL] Source '{0}' ({1}): adapter is not included in this target build.",
         ["check.source_ok"] = "[OK] Source '{0}' ({1}) connected.",
@@ -162,6 +188,30 @@ public static class Messages
         ["alert.sync_failed.body"] = "Mode={0} | Error={1}",
         ["alert.inspect_mismatch.title"] = "LetheWake Inspection Mismatch: {0}",
         ["alert.inspect_mismatch.body"] = "Window={0}..{1} | Mismatches={2} | Healed={3}",
+        ["alert.inspect_failed.title"] = "LetheWake Inspection Failed: {0}",
+        ["alert.inspect_failed.body"] = "Error={0}",
+        ["alert.watchdog_unhealthy.title"] = "LetheWake Main Process Alert [{0}] (#{1})",
+        ["alert.watchdog_unhealthy.body"] = "Status={0} | Detail={1} | FirstDetected={2}",
+        ["alert.watchdog_recovered.title"] = "LetheWake Main Process Recovered [{0}]",
+        ["alert.watchdog_recovered.body"] = "Detail={0}",
+        ["alert.watchdog_crash.title"] = "LetheWake Main Process Crashed [{0}]",
+        ["alert.watchdog_crash.body"] = "Unit={0} | Reason={1}\nRecent Logs:\n{2}",
+
+        ["watchdog.banner"] = "LetheWake Watchdog - Decoupled Out-of-Process Watchdog & Crash Notifier",
+        ["watchdog.usage"] = """
+            Usage:
+              lethewake-watchdog check        --config <path> [--lang zh-CN|en-US]
+              lethewake-watchdog daemon       --config <path> [--interval-seconds 60] [--lang zh-CN|en-US]
+              lethewake-watchdog notify-crash --config <path> [--unit lethewake.service] [--reason <reason>] [--log-tail-lines 30] [--lang zh-CN|en-US]
+
+            Exit codes: 0 = healthy/notified, 1 = unhealthy, 2 = invalid args/config, 130 = cancelled
+            """,
+        ["watchdog.ok"] = "[Watchdog OK] {0}",
+        ["watchdog.unhealthy"] = "[Watchdog ALERT] Status={0} | Alert#{1} sent={2} | {3}",
+        ["watchdog.recovered"] = "[Watchdog RECOVERED] Main process is healthy again: {0}",
+        ["watchdog.daemon_started"] = "[Watchdog] Out-of-process watchdog started. checkEvery={0}s, repeatAlertEvery={1}s, heartbeat={2}",
+        ["watchdog.daemon_stopped"] = "[Watchdog] Out-of-process watchdog stopped gracefully.",
+        ["watchdog.crash_sent"] = "[Watchdog] Crash alert sent (unit={0}).",
 
         ["web.title"] = "LetheWake Operations Console",
         ["web.subtitle"] = "Zero-JVM High-Throughput Sync · Partition Inspection & Atomic Healing",

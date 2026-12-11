@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using LetheWake.Contracts;
 using LetheWake.Core;
+using LetheWake.Core.Diagnostics;
 using LetheWake.Core.Localization;
 using LetheWake.Core.Notifications;
 using LetheWake.Core.Translation;
@@ -260,7 +261,8 @@ internal static class Program
         throw new InvalidOperationException("No state store compiled.");
 #endif
         using var notifier = new WebhookAlertNotifier();
-        var engine = new SyncEngineService(adapters, dorisSink, stateStore, notifier);
+        var fileLogger = new RollingFileLogger(config.Logging, baseFileName: "lethewake-web");
+        var engine = new SyncEngineService(adapters, dorisSink, stateStore, notifier, fileLogger);
 
         var app = LetheWakeWebApp.Create(args, config, engine, stateStore, compiledNames);
         await app.RunAsync();

@@ -11,17 +11,20 @@ public sealed class SyncEngineService : ISyncEngineService
     private readonly IDorisSink _dorisSink;
     private readonly IStateStore _stateStore;
     private readonly IAlertNotifier? _alertNotifier;
+    private readonly IDiagnosticLog? _diagnosticLog;
 
     public SyncEngineService(
         IEnumerable<ISourceAdapter> sources,
         IDorisSink dorisSink,
         IStateStore stateStore,
-        IAlertNotifier? alertNotifier = null)
+        IAlertNotifier? alertNotifier = null,
+        IDiagnosticLog? diagnosticLog = null)
     {
         _sources = sources.ToDictionary(s => s.Kind);
         _dorisSink = dorisSink;
         _stateStore = stateStore;
         _alertNotifier = alertNotifier;
+        _diagnosticLog = diagnosticLog;
     }
 
     public Task<TableSchema> DescribeTableAsync(
@@ -207,6 +210,7 @@ public sealed class SyncEngineService : ISyncEngineService
                 Succeeded: false,
                 ErrorMessage: ex.Message);
 
+            _diagnosticLog?.Error($"Sync failed for table '{table.Name}' (mode={mode}).", ex);
             await _stateStore.SaveSyncReportAsync(report, ct);
             await TryNotifySyncFailureAsync(config, report, ct);
             return report;
@@ -283,6 +287,7 @@ public sealed class SyncEngineService : ISyncEngineService
                 Succeeded: false,
                 ErrorMessage: ex.Message);
 
+            _diagnosticLog?.Error($"Partition rebuild failed for table '{table.Name}' (day={partitionDay:yyyy-MM-dd}).", ex);
             await _stateStore.SaveSyncReportAsync(report, ct);
             await TryNotifySyncFailureAsync(config, report, ct);
             return report;
@@ -378,7 +383,9 @@ public sealed class SyncEngineService : ISyncEngineService
                 Succeeded: false,
                 ErrorMessage: ex.Message);
 
+            _diagnosticLog?.Error($"Inspection failed for table '{table.Name}'.", ex);
             await _stateStore.SaveInspectionReportAsync(report, ct);
+            await TryNotifyInspectionFailureAsync(config, report, ct);
             return report;
         }
     }
@@ -671,9 +678,34 @@ public sealed class SyncEngineService : ISyncEngineService
                 OccurredAtUtc: report.FinishedAtUtc);
             await _alertNotifier.SendAsync(config.Alerts, notification, ct);
         }
-        catch
+        catch (Exception notifyEx)
         {
-            // Never mask the original sync failure due to webhook network issues.
+            // Never mask the original sync failure, but always record webhook delivery failure to diagnostic log.
+            _diagnosticLog?.Error($"Alert webhook delivery failed for sync failure on table '{report.TableName}'.", notifyEx);
+        }
+    }
+
+    private async Task TryNotifyInspectionFailureAsync(LetheWakeConfig config, InspectionReport report, CancellationToken ct)
+    {
+        if (_alertNotifier is null || !config.Alerts.NotifyOnInspectionMismatch || config.Alerts.Channel == AlertChannelKind.None)
+        {
+            return;
+        }
+
+        try
+        {
+            var lang = Messages.Resolve(null, config.Language);
+            var notification = new AlertNotification(
+                Severity: "ERROR",
+                Code: "inspection_failed",
+                Title: Messages.Format(lang, "alert.inspect_failed.title", report.TableName),
+                Body: Messages.Format(lang, "alert.inspect_failed.body", report.ErrorMessage ?? "unknown"),
+                OccurredAtUtc: report.CheckedAtUtc);
+            await _alertNotifier.SendAsync(config.Alerts, notification, ct);
+        }
+        catch (Exception notifyEx)
+        {
+            _diagnosticLog?.Error($"Alert webhook delivery failed for inspection failure on table '{report.TableName}'.", notifyEx);
         }
     }
 
@@ -701,9 +733,9 @@ public sealed class SyncEngineService : ISyncEngineService
                 OccurredAtUtc: report.CheckedAtUtc);
             await _alertNotifier.SendAsync(config.Alerts, notification, ct);
         }
-        catch
+        catch (Exception notifyEx)
         {
-            // Never fail inspection because alert webhook was unreachable.
+            _diagnosticLog?.Error($"Alert webhook delivery failed for inspection mismatch on table '{report.TableName}'.", notifyEx);
         }
     }
 

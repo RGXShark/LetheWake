@@ -1,0 +1,14 @@
+[Unit]
+Description=LetheWake Out-of-Process Crash Notifier for %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Shanghai
+Environment=LETHEWAKE_LANG=zh-CN
+EnvironmentFile=-/etc/lethewake/secrets.env
+# Captures the last 30 lines from systemd-journald (including SIGKILL/OOM or startup stack traces)
+# and sends an immediate crash alert via the decoupled lethewake-watchdog executable.
+ExecStart=/bin/sh -c 'journalctl -u "%i" -n 30 --no-pager | /opt/lethewake/lethewake-watchdog notify-crash --config /etc/lethewake/lethewake.json --unit "%i" --reason "systemd_unit_failed"'
+StandardOutput=journal
+StandardError=journal

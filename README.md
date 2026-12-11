@@ -65,14 +65,18 @@ lethewake/
 │   ├── lethewake.sample.json                # 完整示例配置（含环境变量凭据、告警与日志）
 │   └── doris-4.0-ddl-template.sql           # Doris 4.x ODS Unique Key + 异步物化视图模板
 ├── deploy/
-│   ├── lethewake.service                    # Linux systemd 常驻服务模板（固定 Asia/Shanghai 时区）
+│   ├── lethewake.service                    # Linux systemd 主守护服务（固定时区 + 失败触发 OnFailure 告警）
+│   ├── lethewake-notify@.service            # 独立崩溃告警单元（主进程 OOM/SIGKILL 时抓 journalctl 立即推送）
+│   ├── lethewake-watchdog.service           # 独立进程外看门狗巡检单元（调用 lethewake-watchdog check）
+│   ├── lethewake-watchdog.timer             # 看门狗定时器（每分钟独立探活，主进程挂后持续复报）
 │   ├── install-windows-service.ps1          # Windows 服务/托管引导脚本
 │   └── docker-compose.synthetic.yml         # 本地合成测试容器栈（MySQL 8.4 + Doris 4.1.3）
 ├── src/
 │   ├── LetheWake.Contracts/                 # 零依赖契约、强类型 SplitSpec AST 与 DTO
-│   ├── LetheWake.Core/                      # 流式管道、DorisRowEncoder、Translation/*SqlWriter、Localization、Notifications
+│   ├── LetheWake.Core/                      # 流式管道、DorisRowEncoder、Heartbeat/WatchdogEvaluator、Localization、Notifications
 │   ├── LetheWake.Host.Cli/                  # 独立 CLI 与常驻守护进程（lethewake）
 │   ├── LetheWake.Host.Web/                  # 双语 Web 运维控制台与 REST API（lethewake-web）
+│   ├── LetheWake.Host.Watchdog/             # 完全解耦的独立看门狗进程（lethewake-watchdog，零数据库驱动依赖）
 │   └── Adapters/                            # 按 target 独立可裁剪打包的适配器
 │       ├── LetheWake.Sources.Oracle/
 │       ├── LetheWake.Sources.MySql/
@@ -133,6 +137,11 @@ dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained t
 dotnet publish src/LetheWake.Host.Web -c Release -r linux-x64 --self-contained true `
   -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
   -p:LetheWakeTargets=all -o artifacts/linux-x64-web
+
+# ③ 独立进程外看门狗（零数据库驱动、零 SQLite 原生库，独立于主进程运行）
+dotnet publish src/LetheWake.Host.Watchdog -c Release -r linux-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
+  -o artifacts/linux-x64-watchdog
 ```
 
 ### 2. 按需裁剪 Target 打包
@@ -288,19 +297,31 @@ export TZ=Asia/Shanghai
 /opt/lethewake/lethewake inspect  --config /etc/lethewake/lethewake.json --table mes_work_order --heal
 ```
 
-### 第 4 步：配置 `systemd` 后台常驻守护
+### 第 4 步：配置 `systemd` 后台常驻 + 独立进程外崩溃/持续告警
 
-使用仓库自带的 [deploy/lethewake.service](deploy/lethewake.service)（已内置 `TZ=Asia/Shanghai` 与失败自动重启）：
+使用仓库自带的 4 个解耦 `systemd` 单元模板（主进程与告警看门狗彻底进程隔离，**哪怕主进程 OOM 被内核 `SIGKILL` 杀掉，告警依然持续推送直到恢复**）：
 
 ```bash
-sudo cp deploy/lethewake.service /etc/systemd/system/lethewake.service
+sudo cp deploy/lethewake.service /etc/systemd/system/
+sudo cp deploy/lethewake-notify@.service /etc/systemd/system/
+sudo cp deploy/lethewake-watchdog.service /etc/systemd/system/
+sudo cp deploy/lethewake-watchdog.timer /etc/systemd/system/
+sudo chmod +x /opt/lethewake/lethewake-watchdog
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now lethewake
+sudo systemctl enable --now lethewake-watchdog.timer
 
-# 查看运行状态与实时日志
+# 查看主守护进程状态、看门狗定时器与实时日志
 sudo systemctl status lethewake
+sudo systemctl list-timers lethewake-watchdog.timer
 sudo journalctl -u lethewake -f
 ```
+
+**告警与日志去向说明**：
+- **滚动文件日志**：主进程写入 `/var/log/lethewake/lethewake.log`（含完整异常堆栈与 Webhook 失败记录），看门狗写入 `lethewake-watchdog.log`，Web 写入 `lethewake-web.log`。
+- **进程外崩溃瞬报**：`lethewake.service` 异常退出超过重试上限后由 `systemd` 自动拉起 `lethewake-notify@lethewake.service`，抓取 `journalctl` 最后 30 行并调用 `lethewake-watchdog notify-crash` 推送。
+- **进程外持续复报与恢复通知**：`lethewake-watchdog.timer` 每分钟独立检查心跳文件与 PID 存活状态；一旦主进程死亡、假死或连续失败，按 `Watchdog.RepeatAlertIntervalSeconds`（默认 600 秒）持续复报，恢复后自动推送恢复通知；健康时可选 Ping 外部 `DeadMansSwitchUrlEnv` 防整机断网。
 
 ### 第 5 步：部署双语 Web 运维控制台（可选）
 

@@ -4,6 +4,7 @@
     <Project Path="src/LetheWake.Core/LetheWake.Core.csproj" />
     <Project Path="src/LetheWake.Host.Cli/LetheWake.Host.Cli.csproj" />
     <Project Path="src/LetheWake.Host.Web/LetheWake.Host.Web.csproj" />
+    <Project Path="src/LetheWake.Host.Watchdog/LetheWake.Host.Watchdog.csproj" />
   </Folder>
   <Folder Name="/src/Adapters/">
     <Project Path="src/Adapters/LetheWake.Sink.Doris/LetheWake.Sink.Doris.csproj" />

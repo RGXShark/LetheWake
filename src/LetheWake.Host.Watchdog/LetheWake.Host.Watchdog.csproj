@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>lethewake-watchdog</AssemblyName>
+  </PropertyGroup>
+
+  <!-- Deliberately references ONLY Contracts and Core: zero DB drivers, zero native SQLite, zero coupling to main sync host. -->
+  <ItemGroup>
+    <ProjectReference Include="..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\LetheWake.Core\LetheWake.Core.csproj" />
+  </ItemGroup>
+
+</Project>

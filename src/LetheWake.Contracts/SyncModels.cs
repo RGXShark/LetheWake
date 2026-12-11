@@ -35,6 +35,16 @@ public enum AlertChannelKind
     Feishu
 }
 
+public enum WatchdogHealthStatus
+{
+    Healthy,
+    MissingHeartbeat,
+    DaemonCrashed,
+    ProcessExited,
+    HeartbeatStale,
+    ConsecutiveFailures
+}
+
 public enum RowOperation : byte
 {
     Upsert = 0,
@@ -128,6 +138,7 @@ public sealed record LetheWakeConfig
     public InspectionConfig Inspection { get; init; } = new();
     public AlertConfig Alerts { get; init; } = new();
     public LoggingConfig Logging { get; init; } = new();
+    public WatchdogConfig Watchdog { get; init; } = new();
 }
 
 public sealed record SourceConnectionConfig
@@ -223,6 +234,21 @@ public sealed record LoggingConfig
     public int RetainedFiles { get; init; } = 10;
 }
 
+/// <summary>
+/// Out-of-process watchdog configuration shared via config file only; never couples watchdog runtime to the main sync process.
+/// </summary>
+public sealed record WatchdogConfig
+{
+    public string? HeartbeatFilePath { get; init; }
+    public string? WatchdogStateFilePath { get; init; }
+    public int StaleThresholdSeconds { get; init; } = 300;
+    public int RepeatAlertIntervalSeconds { get; init; } = 600;
+    public bool CheckProcessAlive { get; init; } = true;
+    public bool NotifyOnRecovery { get; init; } = true;
+    public string? DeadMansSwitchUrl { get; init; }
+    public string? DeadMansSwitchUrlEnv { get; init; }
+}
+
 public sealed record RowRecord(
     object?[] Values,
     RowOperation Operation = RowOperation.Upsert,
@@ -303,3 +329,37 @@ public sealed record AlertNotification(
     string Title,
     string Body,
     DateTimeOffset OccurredAtUtc);
+
+/// <summary>
+/// Lightweight file-backed liveness snapshot written atomically by the sync daemon and read independently by LetheWake.Host.Watchdog.
+/// </summary>
+public sealed record DaemonHeartbeat(
+    string ProjectName,
+    int ProcessId,
+    string MachineName,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset LastBeatUtc,
+    string State,
+    long CycleCount,
+    int ConsecutiveFailures,
+    string? LastError,
+    int IntervalSeconds);
+
+/// <summary>
+/// Persistent state owned exclusively by the independent watchdog process to drive repeat-alert cadence and recovery detection.
+/// </summary>
+public sealed record WatchdogMonitorState(
+    bool ActiveIncident,
+    string? LastIncidentCode,
+    DateTimeOffset? FirstDetectedUtc,
+    DateTimeOffset? LastAlertSentUtc,
+    int AlertCount);
+
+public sealed record WatchdogEvaluation(
+    WatchdogHealthStatus Status,
+    string Code,
+    string Detail,
+    bool ShouldSendAlert,
+    bool IsRecovery,
+    bool ShouldPingDeadMansSwitch,
+    WatchdogMonitorState NextState);

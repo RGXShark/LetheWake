@@ -1,0 +1,15 @@
+[Unit]
+Description=LetheWake Out-of-Process Watchdog Check
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lethewake
+Environment=TZ=Asia/Shanghai
+Environment=LETHEWAKE_LANG=zh-CN
+EnvironmentFile=-/etc/lethewake/secrets.env
+ExecStart=/opt/lethewake/lethewake-watchdog check --config /etc/lethewake/lethewake.json
+# Non-zero exit code means the monitored daemon is unhealthy; keep timer firing normally.
+SuccessExitStatus=0 1
+StandardOutput=journal
+StandardError=journal

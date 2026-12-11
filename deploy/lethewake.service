@@ -2,6 +2,9 @@
 Description=LetheWake Sync & Inspection Daemon
 After=network-online.target
 Wants=network-online.target
+OnFailure=lethewake-notify@%n.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -10,7 +13,7 @@ Environment=TZ=Asia/Shanghai
 Environment=LETHEWAKE_LANG=zh-CN
 EnvironmentFile=-/etc/lethewake/secrets.env
 ExecStart=/opt/lethewake/lethewake daemon --config /etc/lethewake/lethewake.json --interval-seconds 60 --inspect-minutes 30
-Restart=always
+Restart=on-failure
 RestartSec=10
 StandardOutput=journal
 StandardError=journal

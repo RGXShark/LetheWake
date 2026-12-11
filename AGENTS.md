@@ -12,6 +12,7 @@ lethewake/
 ├── LetheWake.slnx · Directory.Build.props # Solution & shared net11.0 settings
 ├── .agents/                               # Centralized agent hub (skills + local handoff)
 │   ├── skills/
+│   │   ├── develop/SKILL.md               # Blast-radius map, per-edit dotnet test loop, target-gated publish & Linux guardrails
 │   │   ├── lethewake-connector/SKILL.md   # Adding/modifying source adapters & SqlWriters
 │   │   └── lethewake-doris-ops/SKILL.md   # Doris 4.x DDL, Stream Load, MV & partition healing
 │   └── handoff/                           # Local-only (gitignored): charter, blueprint, wave task packs
@@ -23,6 +24,7 @@ lethewake/
 │   ├── LetheWake.Core/                    # Streaming Channel engine, DorisRowEncoder, Localization, Notifications, Translation/*SqlWriter
 │   ├── LetheWake.Host.Cli/                # Standalone CLI & daemon host (`lethewake`), target-gated packaging
 │   ├── LetheWake.Host.Web/                # Bilingual Web Operations Console (`lethewake-web`), target-gated packaging
+│   ├── LetheWake.Host.Watchdog/           # Decoupled out-of-process watchdog & crash notifier (`lethewake-watchdog`, zero DB adapters)
 │   └── Adapters/                          # Independently target-packaged database/storage adapters
 │       ├── LetheWake.Sources.Oracle/      # Pure-managed Oracle adapter (Oracle.ManagedDataAccess.Core)
 │       ├── LetheWake.Sources.MySql/       # MySQL adapter (MySqlConnector)
@@ -44,6 +46,7 @@ dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=oracle+dori
 dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=mysql+doris  -o artifacts/mysql-doris
 dotnet publish src/LetheWake.Host.Cli -c Release -p:LetheWakeTargets=all          -o artifacts/all
 dotnet publish src/LetheWake.Host.Web -c Release -p:LetheWakeTargets=all          -o artifacts/web-all
+dotnet publish src/LetheWake.Host.Watchdog -c Release                             -o artifacts/watchdog
 ```
 
 CLI exit codes: `0` success, `1` execution failure, `2` invalid arguments / config / target busy, `130` cancelled.

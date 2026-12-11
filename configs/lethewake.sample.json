@@ -49,6 +49,16 @@
     "MaxFileBytes": 10485760,
     "RetainedFiles": 10
   },
+  "Watchdog": {
+    "HeartbeatFilePath": null,
+    "WatchdogStateFilePath": null,
+    "StaleThresholdSeconds": 300,
+    "RepeatAlertIntervalSeconds": 600,
+    "CheckProcessAlive": true,
+    "NotifyOnRecovery": true,
+    "DeadMansSwitchUrl": null,
+    "DeadMansSwitchUrlEnv": "LETHEWAKE_DEADMAN_URL"
+  },
   "Tables": [
     {
       "Name": "mes_work_order",

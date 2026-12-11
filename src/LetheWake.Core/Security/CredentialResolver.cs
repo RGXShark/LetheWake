@@ -41,6 +41,16 @@ public static class CredentialResolver
         return config.WebhookUrl;
     }
 
+    public static string? ResolveDeadMansSwitchUrl(WatchdogConfig config)
+    {
+        if (!string.IsNullOrWhiteSpace(config.DeadMansSwitchUrlEnv))
+        {
+            return Environment.GetEnvironmentVariable(config.DeadMansSwitchUrlEnv);
+        }
+
+        return config.DeadMansSwitchUrl;
+    }
+
     private static string ResolveOptionalEnv(string? envName, string fallback)
     {
         if (string.IsNullOrWhiteSpace(envName))

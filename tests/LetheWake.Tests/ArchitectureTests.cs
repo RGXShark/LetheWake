@@ -61,6 +61,26 @@ public sealed partial class ArchitectureTests
     }
 
     [Fact]
+    public void WatchdogHost_IsCompletelyDecoupledFromAdaptersAndMainHosts()
+    {
+        var repoRoot = FindRepoRoot();
+        var csprojPath = Path.Combine(repoRoot, "src", "LetheWake.Host.Watchdog", "LetheWake.Host.Watchdog.csproj");
+        var doc = XDocument.Load(csprojPath);
+
+        Assert.Empty(doc.Descendants("PackageReference"));
+        var projectRefs = doc.Descendants("ProjectReference")
+            .Select(e => e.Attribute("Include")?.Value ?? string.Empty)
+            .ToList();
+
+        Assert.Equal(2, projectRefs.Count);
+        Assert.Contains(projectRefs, r => r.Contains("LetheWake.Contracts.csproj", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(projectRefs, r => r.Contains("LetheWake.Core.csproj", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(projectRefs, r => r.Contains("Adapters", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(projectRefs, r => r.Contains("Host.Cli", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(projectRefs, r => r.Contains("Host.Web", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public void SourceAndSinkAdapters_NeverEmitRawSqlOutsideTranslationWriters()
     {
         var repoRoot = FindRepoRoot();
