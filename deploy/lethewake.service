@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/lethewake
+Environment=TZ=Asia/Shanghai
+Environment=LETHEWAKE_LANG=zh-CN
 EnvironmentFile=-/etc/lethewake/secrets.env
 ExecStart=/opt/lethewake/lethewake daemon --config /etc/lethewake/lethewake.json --interval-seconds 60 --inspect-minutes 30
 Restart=always

@@ -43,13 +43,14 @@ public sealed class SqliteStateStore : IStateStore
 
         try
         {
+            // Keep the 0-byte lock file persistent (never DeleteOnClose) so Linux flock() always locks
+            // the same inode across competing processes instead of racing on unlinked/recreated paths.
             var stream = new FileStream(
                 lockPath,
                 FileMode.OpenOrCreate,
                 FileAccess.ReadWrite,
                 FileShare.None,
-                bufferSize: 1,
-                FileOptions.DeleteOnClose);
+                bufferSize: 1);
             return ValueTask.FromResult<IAsyncDisposable?>(new FileLockHandle(stream));
         }
         catch (IOException)
