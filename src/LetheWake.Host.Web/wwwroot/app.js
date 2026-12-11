@@ -1,9 +1,11 @@
 let currentLang = 'zh-CN';
 let dict = {};
 
-let activeView = 'home';
+let activePage = 'health'; // 'health' | 'pipelines' | 'wide'
 let selectedTableName = null;
+let selectedWideName = null;
 let detailTab = 'runs';
+let wideTab = 'preview';
 let sourceFilter = null;
 
 let logSource = 'main';
@@ -14,12 +16,17 @@ let openDrawerKind = null;
 let cachedOverview = null;
 let cachedConfig = null;
 let cachedTables = [];
+let cachedWideTables = [];
 let cachedSyncHistory = [];
 let cachedInspectHistory = [];
+let cachedWideHistory = [];
 let cachedTasks = [];
 let cachedConnResults = null;
 let cachedSchemaByTable = {};
 let cachedPreviewByTable = {};
+let cachedWideDdlByName = {};
+let cachedWidePreviewByName = {};
+let cachedDorisMvStatus = null;
 
 const t = (key) => dict[key] || key;
 const zh = () => currentLang === 'zh-CN';
@@ -48,6 +55,22 @@ function fmtDuration(startIso, endIso) {
   return `${Math.max(0, (e - s) / 1000).toFixed(2)}s`;
 }
 
+function wideKindLabel(kind) {
+  if (kind === 'SqlScript') return zh() ? '汇总脚本' : 'SQL Script';
+  return zh() ? '自动宽表' : 'Auto MV';
+}
+
+function wideActionLabel(action) {
+  if (!zh()) return action;
+  const map = {
+    Deploy: '首次建表',
+    Recreate: '重建宽表',
+    Refresh: '自动重算',
+    ExecuteSql: '执行汇总'
+  };
+  return map[action] || action;
+}
+
 function toast(message, kind = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
@@ -68,6 +91,44 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+/* ==================== PAGE NAVIGATION (3 SEPARATE PAGES) ==================== */
+function showView(viewId) {
+  closeDetailMenu();
+  closeWideMenu();
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === viewId));
+  document.querySelectorAll('.pnav-item').forEach((b) => b.classList.toggle('active', b.dataset.page === activePage));
+  window.scrollTo({ top: 0 });
+}
+
+function goPage(page) {
+  activePage = page;
+  selectedTableName = null;
+  selectedWideName = null;
+  if (page === 'health') showView('view-health');
+  else if (page === 'pipelines') { showView('view-pipelines'); renderPipelineList(); }
+  else if (page === 'wide') { showView('view-wide'); renderWideList(); }
+}
+
+function openPipelineDetail(tableName) {
+  activePage = 'pipelines';
+  selectedTableName = tableName;
+  selectedWideName = null;
+  detailTab = 'runs';
+  showView('view-pipeline-detail');
+  document.querySelectorAll('#view-pipeline-detail .dtab').forEach((b) => b.classList.toggle('active', b.dataset.dtab === detailTab));
+  renderPipelineDetail();
+}
+
+function openWideDetail(wideName) {
+  activePage = 'wide';
+  selectedWideName = wideName;
+  selectedTableName = null;
+  wideTab = 'preview';
+  showView('view-wide-detail');
+  document.querySelectorAll('#view-wide-detail .dtab').forEach((b) => b.classList.toggle('active', b.dataset.wtab === wideTab));
+  renderWideDetail();
+}
+
 /* ==================== I18N & THEME ==================== */
 async function loadI18n(lang) {
   const data = await apiJson(`/api/i18n/${encodeURIComponent(lang)}`);
@@ -76,6 +137,10 @@ async function loadI18n(lang) {
   document.documentElement.lang = currentLang;
   document.title = 'LetheWake';
 
+  document.getElementById('lbl-pnav-health').textContent = zh() ? '链路状态' : 'Topology';
+  document.getElementById('lbl-pnav-pipelines').textContent = zh() ? '同步管道' : 'Pipelines';
+  document.getElementById('lbl-pnav-wide').textContent = zh() ? '宽表视图' : 'Wide Tables';
+
   document.getElementById('lbl-nav-tasks').textContent = zh() ? '任务' : 'Tasks';
   document.getElementById('btn-open-logs').textContent = zh() ? '日志' : 'Logs';
   document.getElementById('btn-open-config').textContent = zh() ? '配置' : 'Config';
@@ -83,20 +148,35 @@ async function loadI18n(lang) {
 
   document.getElementById('lbl-health').textContent = zh() ? '链路状态' : 'Topology';
   document.getElementById('btn-check-conn').textContent = zh() ? '测连通' : 'Ping';
+
   document.getElementById('lbl-pipelines').textContent = zh() ? '同步管道' : 'Pipelines';
   document.getElementById('table-search').placeholder = zh() ? '搜索…' : 'Filter…';
   document.getElementById('btn-add-table').textContent = zh() ? '+ 新增' : '+ New';
   document.getElementById('pipeline-empty').textContent = t('web.empty.tables');
 
-  document.getElementById('back-label').textContent = zh() ? '全部管道' : 'Pipelines';
+  document.getElementById('back-pipelines-label').textContent = zh() ? '同步管道' : 'Pipelines';
   document.getElementById('btn-detail-inc').textContent = zh() ? '增量同步' : 'Inc Sync';
   document.getElementById('btn-detail-inspect-heal').textContent = zh() ? '巡检自愈' : 'Inspect';
   document.getElementById('btn-detail-more').textContent = zh() ? '更多 ▾' : 'More ▾';
-
   document.getElementById('dtab-runs').textContent = zh() ? '记录' : 'Runs';
   document.getElementById('dtab-inspections').textContent = zh() ? '巡检' : 'Inspect';
   document.getElementById('dtab-schema').textContent = zh() ? '结构' : 'Schema';
   document.getElementById('dtab-preview').textContent = zh() ? '预览' : 'Preview';
+
+  document.getElementById('lbl-wide-tables').textContent = zh() ? '宽表视图' : 'Wide Tables';
+  document.getElementById('lbl-wide-sub').textContent = zh()
+    ? '将多张同步基表在 Doris 内关联或汇总，供 BI 直接查询'
+    : 'Joins & aggregations run inside Apache Doris 4.x';
+  document.getElementById('btn-add-wide').textContent = zh() ? '+ 新增宽表' : '+ New Wide Table';
+  document.getElementById('wide-empty').textContent = zh()
+    ? '暂无宽表视图。点击「+ 新增宽表」把多张基表在 Doris 里拼成业务宽表。'
+    : 'No wide tables configured yet.';
+  document.getElementById('back-wide-label').textContent = zh() ? '宽表视图' : 'Wide Tables';
+  document.getElementById('btn-wide-edit').textContent = zh() ? '编辑规则' : 'Edit';
+  document.getElementById('btn-wide-more').textContent = zh() ? '更多 ▾' : 'More ▾';
+  document.getElementById('wtab-preview').textContent = zh() ? '结果预览' : 'Preview';
+  document.getElementById('wtab-runs').textContent = zh() ? '执行记录' : 'Runs';
+  document.getElementById('wtab-sql').textContent = zh() ? '聚合 SQL' : 'SQL';
 }
 
 function applyTheme(theme) {
@@ -108,28 +188,37 @@ function applyTheme(theme) {
 /* ==================== DATA REFRESH ==================== */
 async function refreshAll(silent = false) {
   try {
-    const [overview, cfg, tables, syncs, inspects, tasks] = await Promise.all([
+    const [overview, cfg, tables, wideTables, syncs, inspects, wideHistory, tasks] = await Promise.all([
       apiJson('/api/overview'),
       apiJson('/api/config/sanitized'),
       apiJson('/api/tables'),
+      apiJson('/api/wide-tables'),
       apiJson('/api/history/sync?limit=100'),
       apiJson('/api/history/inspect?limit=100'),
+      apiJson('/api/history/wide-tables?limit=100'),
       apiJson('/api/tasks')
     ]);
 
     cachedOverview = overview;
     cachedConfig = cfg;
     cachedTables = tables;
+    cachedWideTables = wideTables;
     cachedSyncHistory = syncs;
     cachedInspectHistory = inspects;
+    cachedWideHistory = wideHistory;
     cachedTasks = tasks;
 
     document.getElementById('top-project').textContent = overview.projectName || '-';
-    renderTaskBadge(tasks);
-    renderTopology(overview, cfg);
-    renderPipelineList();
+    document.getElementById('pnav-count-pipes').textContent = tables.length;
+    document.getElementById('pnav-count-wide').textContent = wideTables.length;
 
-    if (activeView === 'detail' && selectedTableName) renderPipelineDetail();
+    renderTaskBadge(tasks);
+    renderHealthPage(overview, cfg);
+    renderPipelineList();
+    renderWideList();
+
+    if (selectedTableName) renderPipelineDetail();
+    if (selectedWideName) renderWideDetail();
     if (openDrawerKind === 'tasks') renderTasksDrawer();
     if (openDrawerKind === 'logs') await renderLogsDrawer();
     if (openDrawerKind === 'config') renderConfigDrawer();
@@ -150,13 +239,12 @@ function renderTaskBadge(tasks) {
   document.getElementById('tasks-dot').className = `pulse-dot ${running > 0 ? 'running' : 'idle'}`;
 }
 
-/* ==================== 01. TOPOLOGY ==================== */
-function renderTopology(ov, cfg) {
+/* ==================== PAGE 01: HEALTH TOPOLOGY ==================== */
+function renderHealthPage(ov, cfg) {
   if (cachedConnResults) {
     document.getElementById('health-checked-at').textContent = fmtTime(cachedConnResults.checkedAtUtc);
   }
 
-  // Sources (click to filter pipelines)
   const sourcesEl = document.getElementById('topo-sources');
   sourcesEl.innerHTML = (cfg.sources || []).map((s) => {
     const chk = cachedConnResults?.items.find((x) => x.name === s.name);
@@ -164,10 +252,10 @@ function renderTopology(ov, cfg) {
     const count = cachedTables.filter((tb) => tb.sourceName === s.name).length;
     const sub = chk
       ? (chk.ok ? `${chk.elapsedMs}ms` : chk.message)
-      : `${count} ${zh() ? '管道' : 'pipelines'}`;
+      : `${count} ${zh() ? '张同步表' : 'tables'}`;
 
     return `
-      <button type="button" class="topo-node ${sourceFilter === s.name ? 'selected' : ''}" data-topo-source="${esc(s.name)}">
+      <button type="button" class="topo-node" data-jump-source="${esc(s.name)}">
         <div class="node-top">
           <span class="sq-dot ${dotCls}"></span>
           <span class="node-title">${esc(s.name)}</span>
@@ -178,15 +266,13 @@ function renderTopology(ov, cfg) {
     `;
   }).join('');
 
-  sourcesEl.querySelectorAll('[data-topo-source]').forEach((btn) => {
+  sourcesEl.querySelectorAll('[data-jump-source]').forEach((btn) => {
     btn.onclick = () => {
-      sourceFilter = sourceFilter === btn.dataset.topoSource ? null : btn.dataset.topoSource;
-      renderTopology(cachedOverview, cachedConfig);
-      renderPipelineList();
+      sourceFilter = btn.dataset.jumpSource;
+      goPage('pipelines');
     };
   });
 
-  // Engine status (pure visual indicator, no duplicate click target)
   const d = ov.daemon || {};
   const dCls = d.status === 'Healthy' ? 'ok' : d.status === 'MissingHeartbeat' ? 'warn' : 'fail';
   const dLabel = d.status === 'Healthy'
@@ -199,12 +285,10 @@ function renderTopology(ov, cfg) {
   const tag = document.getElementById('topo-daemon-tag');
   tag.className = `node-code ${dCls}`;
   tag.textContent = dLabel;
-
   document.getElementById('topo-engine-metrics').textContent = zh()
-    ? `${ov.tableCount} 管道  /  ${ov.recentSyncFailures || 0} 失败  /  ${ov.recentMismatches || 0} 差异`
-    : `${ov.tableCount} pipes  /  ${ov.recentSyncFailures || 0} err  /  ${ov.recentMismatches || 0} diff`;
+    ? `${ov.tableCount} 管道  /  ${ov.wideTableCount || 0} 宽表  /  ${ov.recentSyncFailures || 0} 失败`
+    : `${ov.tableCount} pipes  /  ${ov.wideTableCount || 0} wide  /  ${ov.recentSyncFailures || 0} err`;
 
-  // Doris target (pure visual status)
   const dorisChk = cachedConnResults?.items.find((x) => x.role === 'Sink');
   const dorisDot = dorisChk ? (dorisChk.ok ? 'ok' : 'fail') : 'idle';
   const dorisSub = dorisChk
@@ -221,9 +305,32 @@ function renderTopology(ov, cfg) {
       <div class="node-sub">${esc(dorisSub)}</div>
     </div>
   `;
+
+  // Clean 3-cell Swiss navigation summary below topology
+  document.getElementById('health-summary-grid').innerHTML = `
+    <div class="hsum-cell" id="hsum-pipes">
+      <div class="hsum-k">02 · ${zh() ? '同步管道' : 'PIPELINES'}</div>
+      <div class="hsum-v">${ov.tableCount}</div>
+      <div class="hsum-sub">${zh() ? `近期写入 ${(ov.recentLoadedRows || 0).toLocaleString()} 行` : `${(ov.recentLoadedRows || 0).toLocaleString()} rows loaded`}</div>
+    </div>
+    <div class="hsum-cell" id="hsum-wide">
+      <div class="hsum-k">03 · ${zh() ? '宽表视图' : 'WIDE TABLES'}</div>
+      <div class="hsum-v">${ov.wideTableCount || 0}</div>
+      <div class="hsum-sub">${zh() ? 'Doris 内关联聚合，基表更新后自动重算' : 'Auto-refreshed in Doris'}</div>
+    </div>
+    <div class="hsum-cell" id="hsum-health">
+      <div class="hsum-k">${zh() ? '异常与巡检自愈' : 'ERRORS & HEALING'}</div>
+      <div class="hsum-v" style="color:${(ov.recentSyncFailures || 0) > 0 ? 'var(--signal)' : 'var(--ok)'}">${ov.recentSyncFailures || 0} / ${ov.recentHealedPartitions || 0}</div>
+      <div class="hsum-sub">${zh() ? '失败记录 / 自动修复分区' : 'Failures / Healed partitions'}</div>
+    </div>
+  `;
+
+  document.getElementById('hsum-pipes').onclick = () => goPage('pipelines');
+  document.getElementById('hsum-wide').onclick = () => goPage('wide');
+  document.getElementById('hsum-health').onclick = renderLogsDrawer;
 }
 
-/* ==================== 02. PIPELINE LIST (ZERO BUTTONS PER ROW) ==================== */
+/* ==================== PAGE 02: PIPELINES LIST ==================== */
 function renderPipelineList() {
   const search = (document.getElementById('table-search').value || '').trim().toLowerCase();
   const chip = document.getElementById('active-source-chip');
@@ -296,29 +403,10 @@ function renderPipelineList() {
   });
 }
 
-/* ==================== LEVEL 2: PIPELINE DETAIL ==================== */
-function openPipelineDetail(tableName) {
-  selectedTableName = tableName;
-  activeView = 'detail';
-  detailTab = 'runs';
-  document.getElementById('view-home').classList.remove('active');
-  document.getElementById('view-detail').classList.add('active');
-  document.querySelectorAll('.dtab').forEach((b) => b.classList.toggle('active', b.dataset.dtab === detailTab));
-  renderPipelineDetail();
-  window.scrollTo({ top: 0 });
-}
-
-function goHome() {
-  closeDetailMenu();
-  activeView = 'home';
-  selectedTableName = null;
-  document.getElementById('view-detail').classList.remove('active');
-  document.getElementById('view-home').classList.add('active');
-}
-
+/* ==================== PAGE 02B: PIPELINE DETAIL ==================== */
 function renderPipelineDetail() {
   const row = cachedTables.find((x) => x.name === selectedTableName);
-  if (!row) { goHome(); return; }
+  if (!row) { goPage('pipelines'); return; }
 
   const dotCls = !row.latestSync ? 'idle' : row.latestSync.succeeded ? 'ok' : 'fail';
   const srcFull = row.sourceSchema ? `${row.sourceSchema}.${row.sourceTable}` : row.sourceTable;
@@ -343,7 +431,7 @@ function openDetailMenu(anchorBtn) {
   menu.innerHTML = `
     <button class="menu-item" data-dm="inspect-readonly">${zh() ? '只读巡检' : 'Read-Only Inspect'}</button>
     <button class="menu-item" data-dm="heal-day">${zh() ? '单分区补数' : 'Rebuild Partition'}</button>
-    ${hasMv ? `<button class="menu-item" data-dm="refresh-mv">${zh() ? '刷新物化视图' : 'Refresh MVs'}</button>` : ''}
+    ${hasMv ? `<button class="menu-item" data-dm="refresh-mv">${zh() ? '刷新关联宽表' : 'Refresh MVs'}</button>` : ''}
     <div class="menu-sep"></div>
     <button class="menu-item" data-dm="edit">${zh() ? '编辑配置' : 'Edit Config'}</button>
     <button class="menu-item danger" data-dm="sync-full">${zh() ? '全量同步' : 'Full Sync'}</button>
@@ -391,10 +479,10 @@ function renderDetailRunsTab(row) {
 
   document.getElementById('detail-body').innerHTML = `
     <div class="meta-strip">
-      <div class="meta-box"><div class="meta-box-k">WATERMARK</div><div class="meta-box-v">${esc(wm)}</div></div>
-      <div class="meta-box"><div class="meta-box-k">PK / PARTITION</div><div class="meta-box-v">${esc((row.primaryKeys || []).join(',') || '-')} / ${esc(row.partitionColumn || '-')}</div></div>
-      <div class="meta-box"><div class="meta-box-k">PARALLELISM</div><div class="meta-box-v">${row.parallelism}R · ${row.writeParallelism}W</div></div>
-      <div class="meta-box"><div class="meta-box-k">DOWNSTREAM MV</div><div class="meta-box-v">${esc(mvs)}</div></div>
+      <div class="meta-box"><div class="meta-box-k">${zh() ? '最新水位' : 'WATERMARK'}</div><div class="meta-box-v">${esc(wm)}</div></div>
+      <div class="meta-box"><div class="meta-box-k">${zh() ? '主键 / 分区' : 'PK / PARTITION'}</div><div class="meta-box-v">${esc((row.primaryKeys || []).join(',') || '-')} / ${esc(row.partitionColumn || '-')}</div></div>
+      <div class="meta-box"><div class="meta-box-k">${zh() ? '读写并发' : 'PARALLELISM'}</div><div class="meta-box-v">${row.parallelism}R · ${row.writeParallelism}W</div></div>
+      <div class="meta-box"><div class="meta-box-k">${zh() ? '下游宽表' : 'WIDE TABLES'}</div><div class="meta-box-v">${esc(mvs)}</div></div>
     </div>
     ${tableHtml}
   `;
@@ -410,9 +498,9 @@ function renderDetailInspectionsTab(row) {
   document.getElementById('detail-body').innerHTML = inspects.map((insp) => {
     const diffs = insp.mismatches || [];
     const diffHtml = diffs.length === 0
-      ? `<div class="quiet-meta" style="color:var(--ok)">OK</div>`
+      ? `<div class="quiet-meta" style="color:var(--ok)">${zh() ? '所有热分区数据完全一致' : 'All partitions match'}</div>`
       : `<div class="table-wrap" style="margin-top:10px"><table class="clean-table">
-           <thead><tr><th>DAY</th><th>REASON</th><th>SRC / DST</th><th></th></tr></thead>
+           <thead><tr><th>${zh() ? '日期' : 'DAY'}</th><th>${zh() ? '差异原因' : 'REASON'}</th><th>${zh() ? '源端 / 目标行' : 'SRC / DST'}</th><th></th></tr></thead>
            <tbody>${diffs.map((d) => `
              <tr>
                <td><strong>${esc(d.partitionDay)}</strong></td>
@@ -427,7 +515,7 @@ function renderDetailInspectionsTab(row) {
       <div class="card">
         <div class="card-title-row">
           <div>
-            <span class="badge ${insp.succeeded ? (diffs.length > 0 ? 'warn' : 'ok') : 'fail'}">${insp.succeeded ? 'OK' : 'FAIL'}</span>
+            <span class="badge ${insp.succeeded ? (diffs.length > 0 ? 'warn' : 'ok') : 'fail'}">${insp.succeeded ? (zh() ? '正常' : 'OK') : (zh() ? '失败' : 'FAIL')}</span>
             <strong style="margin-left:8px;font-family:var(--mono)">${esc(insp.fromDay)} .. ${esc(insp.toDay)}</strong>
           </div>
           <span class="quiet-meta">${esc(fmtTime(insp.checkedAtUtc))}</span>
@@ -444,15 +532,12 @@ function renderDetailInspectionsTab(row) {
 
 async function renderDetailSchemaTab(row, force = false) {
   const body = document.getElementById('detail-body');
-  if (!force && cachedSchemaByTable[row.name]) {
-    paintSchemaTab(row, cachedSchemaByTable[row.name]);
-    return;
-  }
-  body.innerHTML = `<div class="empty-box">Loading…</div>`;
+  if (!force && cachedSchemaByTable[row.name]) { paintSchemaTab(row, cachedSchemaByTable[row.name]); return; }
+  body.innerHTML = '<div class="empty-box">Loading…</div>';
   try {
     const data = await apiJson(`/api/tables/${encodeURIComponent(row.name)}/describe`);
     cachedSchemaByTable[row.name] = data;
-    if (activeView === 'detail' && selectedTableName === row.name && detailTab === 'schema') paintSchemaTab(row, data);
+    if (selectedTableName === row.name && detailTab === 'schema') paintSchemaTab(row, data);
   } catch (err) {
     body.innerHTML = `<div class="card"><div class="callout danger">${esc(err.message)}</div><button class="btn sm" id="btn-retry-schema">${zh() ? '重试' : 'Retry'}</button></div>`;
     document.getElementById('btn-retry-schema').onclick = () => renderDetailSchemaTab(row, true);
@@ -501,19 +586,19 @@ function paintSchemaTab(row, data) {
 async function renderDetailPreviewTab(row, limit = 20, force = false) {
   const body = document.getElementById('detail-body');
   const key = `${row.name}:${limit}`;
-  if (!force && cachedPreviewByTable[key]) { paintPreviewTab(row, cachedPreviewByTable[key], limit); return; }
-  body.innerHTML = `<div class="empty-box">Loading…</div>`;
+  if (!force && cachedPreviewByTable[key]) { paintPreviewTab(cachedPreviewByTable[key]); return; }
+  body.innerHTML = '<div class="empty-box">Loading…</div>';
   try {
     const data = await apiJson(`/api/tables/${encodeURIComponent(row.name)}/preview?limit=${limit}`);
     cachedPreviewByTable[key] = data;
-    if (activeView === 'detail' && selectedTableName === row.name && detailTab === 'preview') paintPreviewTab(row, data, limit);
+    if (selectedTableName === row.name && detailTab === 'preview') paintPreviewTab(data);
   } catch (err) {
     body.innerHTML = `<div class="card"><div class="callout danger">${esc(err.message)}</div><button class="btn sm" id="btn-retry-prev">${zh() ? '重试' : 'Retry'}</button></div>`;
     document.getElementById('btn-retry-prev').onclick = () => renderDetailPreviewTab(row, limit, true);
   }
 }
 
-function paintPreviewTab(row, data, limit) {
+function paintPreviewTab(data) {
   const cols = data.columns || [];
   const rows = data.rows || [];
   document.getElementById('detail-body').innerHTML = `
@@ -527,6 +612,236 @@ function paintPreviewTab(row, data, limit) {
         </div>`}
     </div>
   `;
+}
+
+/* ==================== PAGE 03: WIDE TABLES LIST (PLAIN CHINESE) ==================== */
+function renderWideList() {
+  document.getElementById('wide-count').textContent = cachedWideTables.length;
+  const listEl = document.getElementById('wide-list');
+  const emptyEl = document.getElementById('wide-empty');
+
+  if (cachedWideTables.length === 0) {
+    listEl.innerHTML = '';
+    listEl.classList.add('hidden');
+    emptyEl.classList.remove('hidden');
+    return;
+  }
+
+  listEl.classList.remove('hidden');
+  emptyEl.classList.add('hidden');
+
+  listEl.innerHTML = cachedWideTables.map((w) => {
+    const kindText = wideKindLabel(w.kind);
+    const descOrSource = w.description || `${(w.upstreamTables || []).join(' + ')} → ${w.name}`;
+    let dotCls = 'idle';
+    let stateCls = '';
+    let stateText = zh() ? '未创建' : 'Not deployed';
+
+    if (w.latestRun) {
+      if (w.latestRun.succeeded) {
+        dotCls = 'ok';
+        stateCls = 'ok';
+        stateText = `${wideActionLabel(w.latestRun.action)} · ${fmtDuration(w.latestRun.startedAtUtc, w.latestRun.finishedAtUtc)}`;
+      } else {
+        dotCls = 'fail';
+        stateCls = 'fail';
+        stateText = zh() ? '执行失败' : 'Failed';
+      }
+    }
+
+    return `
+      <div class="pipeline-row" data-open-wide="${esc(w.name)}">
+        <div class="pl-left">
+          <span class="sq-dot ${dotCls}"></span>
+          <span class="pl-name">${esc(w.name)}</span>
+        </div>
+        <div class="pl-mid">
+          <span class="code-tag">${esc(kindText)}</span>
+          <span class="pl-route">${esc(descOrSource)}</span>
+        </div>
+        <div class="pl-right">
+          <span class="pl-state ${stateCls}">${esc(stateText)}</span>
+          <span class="pl-arrow" aria-hidden="true">→</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  listEl.querySelectorAll('[data-open-wide]').forEach((el) => {
+    el.onclick = () => openWideDetail(el.dataset.openWide);
+  });
+}
+
+/* ==================== PAGE 03B: WIDE TABLE DETAIL (PLAIN CHINESE + PREVIEW) ==================== */
+function renderWideDetail() {
+  const w = cachedWideTables.find((x) => x.name === selectedWideName);
+  if (!w) { goPage('wide'); return; }
+
+  const hasRun = !!w.latestRun;
+  const dotCls = !hasRun ? 'idle' : w.latestRun.succeeded ? 'ok' : 'fail';
+  document.getElementById('wide-status-dot').className = `sq-dot ${dotCls}`;
+  document.getElementById('wide-name').textContent = w.name;
+  document.getElementById('wide-kind-badge').textContent = wideKindLabel(w.kind);
+  document.getElementById('wide-desc').textContent = w.description
+    || (w.kind === 'AsyncMv'
+      ? (zh() ? '上游基表同步后，Doris 自动按天分区增量重算此宽表' : 'Auto-refreshed by Doris when upstream base tables change')
+      : (zh() ? '上游基表同步后，在 Doris 内自动执行此汇总 SQL' : 'Executed in Doris when upstream base tables change'));
+
+  // Smart single primary CTA: first time -> 首次建表, already deployed -> 立即重算
+  const primaryBtn = document.getElementById('btn-wide-primary');
+  primaryBtn.textContent = hasRun
+    ? (zh() ? '立即重算' : 'Refresh Now')
+    : (zh() ? '首次建表' : 'Create in Doris');
+  primaryBtn.dataset.action = hasRun ? 'wide-run' : 'wide-deploy';
+
+  // Visual lineage bar
+  const ups = w.upstreamTables || [];
+  const upHtml = ups.length > 0
+    ? ups.map((name, idx) => {
+        const tb = cachedTables.find((x) => x.name.toLowerCase() === name.toLowerCase());
+        const dCls = !tb?.latestSync ? 'idle' : tb.latestSync.succeeded ? 'ok' : 'fail';
+        const plus = idx > 0 ? '<span class="lineage-op">+</span>' : '';
+        return `${plus}<button type="button" class="lineage-chip" data-jump-base="${esc(name)}"><span class="sq-dot ${dCls}"></span>${esc(name)}</button>`;
+      }).join('')
+    : `<span class="quiet-meta">${zh() ? '无绑定上游基表（仅手动触发）' : 'Manual only'}</span>`;
+
+  document.getElementById('wide-lineage').innerHTML = `
+    ${upHtml}
+    <span class="lineage-op">── ${zh() ? 'Doris 聚合计算' : 'Doris Compute'} ──▶</span>
+    <span class="lineage-chip target">${esc(cachedOverview?.dorisDatabase || 'ods')}.${esc(w.name)}</span>
+  `;
+
+  document.querySelectorAll('[data-jump-base]').forEach((b) => {
+    b.onclick = () => {
+      if (cachedTables.some((x) => x.name.toLowerCase() === b.dataset.jumpBase.toLowerCase())) {
+        openPipelineDetail(b.dataset.jumpBase);
+      }
+    };
+  });
+
+  if (wideTab === 'preview') renderWidePreviewTab(w);
+  else if (wideTab === 'runs') renderWideRunsTab(w);
+  else if (wideTab === 'sql') renderWideSqlTab(w);
+}
+
+function openWideMenu(anchorBtn) {
+  const w = cachedWideTables.find((x) => x.name === selectedWideName);
+  if (!w) return;
+  const menu = document.getElementById('wide-menu');
+  menu.innerHTML = `
+    <button class="menu-item" data-wm="doris-status">${zh() ? '查询 Doris 实时状态' : 'Check Doris Status'}</button>
+    <button class="menu-item" data-wm="deploy">${zh() ? '首次建表 / 同步定义' : 'Deploy to Doris'}</button>
+    ${w.kind === 'AsyncMv' ? `<button class="menu-item danger" data-wm="recreate">${zh() ? '删除并重建宽表' : 'Drop & Recreate'}</button>` : ''}
+  `;
+  menu.classList.remove('hidden');
+  const rect = anchorBtn.getBoundingClientRect();
+  menu.style.left = `${Math.min(window.innerWidth - 190, Math.max(12, rect.right - 180))}px`;
+  menu.style.top = `${rect.bottom + 6}px`;
+}
+
+function closeWideMenu() {
+  document.getElementById('wide-menu').classList.add('hidden');
+}
+
+async function renderWidePreviewTab(w, force = false) {
+  const body = document.getElementById('wide-body');
+  if (!force && cachedWidePreviewByName[w.name]) {
+    paintWidePreview(w, cachedWidePreviewByName[w.name]);
+    return;
+  }
+  body.innerHTML = '<div class="empty-box">Loading…</div>';
+  try {
+    const data = await apiJson(`/api/wide-tables/${encodeURIComponent(w.name)}/preview?limit=20`);
+    cachedWidePreviewByName[w.name] = data;
+    if (selectedWideName === w.name && wideTab === 'preview') paintWidePreview(w, data);
+  } catch (err) {
+    body.innerHTML = `
+      <div class="card">
+        <div class="callout danger">${esc(err.message)}</div>
+        <button class="btn sm" id="btn-wprev-retry">${zh() ? '重试加载' : 'Retry'}</button>
+      </div>`;
+    document.getElementById('btn-wprev-retry').onclick = () => renderWidePreviewTab(w, true);
+  }
+}
+
+function paintWidePreview(w, data) {
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  document.getElementById('wide-body').innerHTML = `
+    <div class="card flush">
+      ${rows.length === 0
+        ? `<div class="empty-box">${zh() ? '宽表暂无数据，请先确认上游基表已同步并点击「立即重算」。' : 'No rows yet.'}</div>`
+        : `<div class="table-wrap" style="max-height:58vh">
+             <table class="preview-table">
+               <thead><tr><th>#</th>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+               <tbody>${rows.map((vals, idx) => `<tr><td>${idx + 1}</td>${vals.map((v) => `<td>${v === null || v === undefined ? '<span class="quiet-meta">NULL</span>' : esc(v)}</td>`).join('')}</tr>`).join('')}</tbody>
+             </table>
+           </div>`}
+    </div>
+  `;
+}
+
+function renderWideRunsTab(w) {
+  const runs = cachedWideHistory.filter((r) => r.wideTableName === w.name);
+  const live = cachedDorisMvStatus?.items?.find((m) => m.name.toLowerCase() === w.name.toLowerCase());
+
+  const strip = live
+    ? `<div class="meta-strip">
+         <div class="meta-box"><div class="meta-box-k">${zh() ? 'Doris 状态' : 'DORIS STATE'}</div><div class="meta-box-v">${esc(live.state)}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '与基表一致' : 'IN SYNC'}</div><div class="meta-box-v">${live.syncWithBaseTable ? (zh() ? '已同步' : 'YES') : (zh() ? '待重算' : 'STALE')}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '上次刷新' : 'LAST REFRESH'}</div><div class="meta-box-v">${esc(live.lastRefreshState || '-')} · ${esc(live.lastRefreshDuration || '-')}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '刷新时间' : 'UPDATED'}</div><div class="meta-box-v">${esc(live.lastRefreshTime || '-')}</div></div>
+       </div>`
+    : `<div class="meta-strip">
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '宽表类型' : 'TYPE'}</div><div class="meta-box-v">${esc(wideKindLabel(w.kind))}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '自动分区列' : 'PARTITION'}</div><div class="meta-box-v">${esc(w.partitionColumn || '-')}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '分桶方式' : 'BUCKETING'}</div><div class="meta-box-v">${esc(w.distributedByColumn || (zh() ? '随机自动' : 'RANDOM'))}</div></div>
+         <div class="meta-box"><div class="meta-box-k">${zh() ? '联动基表' : 'UPSTREAM'}</div><div class="meta-box-v">${(w.upstreamTables || []).length} ${zh() ? '张' : 'tables'}</div></div>
+       </div>`;
+
+  const tableHtml = runs.length === 0
+    ? `<div class="empty-box">${zh() ? '暂无执行记录' : 'No runs yet'}</div>`
+    : `<div class="card flush"><div class="table-wrap"><table class="clean-table">
+         <thead><tr><th>${zh() ? '状态' : 'Status'}</th><th>${zh() ? '时间' : 'Time'}</th><th>${zh() ? '操作' : 'Action'}</th><th>${zh() ? '耗时' : 'Elapsed'}</th><th>${zh() ? '结果说明' : 'Result'}</th></tr></thead>
+         <tbody>${runs.map((r) => `
+           <tr>
+             <td><span class="badge ${r.succeeded ? 'ok' : 'fail'}">${r.succeeded ? (zh() ? '正常' : 'OK') : (zh() ? '失败' : 'FAIL')}</span></td>
+             <td>${esc(fmtTime(r.startedAtUtc))}</td>
+             <td>${esc(wideActionLabel(r.action))}</td>
+             <td>${esc(fmtDuration(r.startedAtUtc, r.finishedAtUtc))}</td>
+             <td style="max-width:380px;color:${r.errorMessage ? 'var(--signal)' : 'var(--muted)'}">${esc(r.errorMessage || r.message || '-')}</td>
+           </tr>
+         `).join('')}</tbody>
+       </table></div></div>`;
+
+  document.getElementById('wide-body').innerHTML = strip + tableHtml;
+}
+
+async function renderWideSqlTab(w) {
+  const body = document.getElementById('wide-body');
+  if (!cachedWideDdlByName[w.name]) {
+    body.innerHTML = '<div class="empty-box">Loading…</div>';
+    try {
+      cachedWideDdlByName[w.name] = await apiJson(`/api/wide-tables/${encodeURIComponent(w.name)}/ddl`);
+    } catch (err) {
+      body.innerHTML = `<div class="callout danger">${esc(err.message)}</div>`;
+      return;
+    }
+  }
+  const ddl = cachedWideDdlByName[w.name]?.ddl || w.querySql || '';
+  body.innerHTML = `
+    <div class="card">
+      <div class="card-title-row">
+        <h3>${w.kind === 'AsyncMv' ? (zh() ? '自动生成的 Doris 建宽表 SQL' : 'Generated Doris Async MV DDL') : (zh() ? 'Doris 汇总加工 SQL' : 'Doris SQL Script')}</h3>
+        <button class="btn sm primary" id="btn-w-copy">${zh() ? '复制 SQL' : 'Copy'}</button>
+      </div>
+      <div class="code-block">${esc(ddl)}</div>
+    </div>
+  `;
+  document.getElementById('btn-w-copy').onclick = async () => {
+    await navigator.clipboard.writeText(ddl);
+    toast(zh() ? '已复制 SQL' : 'Copied', 'ok');
+  };
 }
 
 /* ==================== DRAWERS & MODALS ==================== */
@@ -669,13 +984,13 @@ function renderConfigDrawer() {
   openDrawer(zh() ? '系统配置' : 'Configuration', c.configFilePath || '', body, '', 'config');
 }
 
-/* ==================== ACTIONS & MODALS ==================== */
+/* ==================== ACTIONS & EDITORS ==================== */
 async function runConnectivityCheck() {
   const btn = document.getElementById('btn-check-conn');
   btn.disabled = true;
   try {
     cachedConnResults = await apiJson('/api/check', { method: 'POST' });
-    renderTopology(cachedOverview, cachedConfig);
+    renderHealthPage(cachedOverview, cachedConfig);
     const failed = cachedConnResults.items.filter((x) => !x.ok).length;
     toast(failed === 0 ? (zh() ? '全部连通' : 'All OK') : (zh() ? `${failed} 项连接失败` : `${failed} failed`), failed === 0 ? 'ok' : 'error');
   } catch (err) { toast(err.message, 'error'); }
@@ -686,6 +1001,9 @@ async function startTask(action, tableName = null, partitionDay = null) {
   try {
     const task = await apiJson('/api/tasks/run', { method: 'POST', body: JSON.stringify({ action, tableName, partitionDay }) });
     toast(`${task.action} · ${task.target}`, 'ok');
+    if (action.startsWith('wide-') && tableName) {
+      delete cachedWidePreviewByName[tableName];
+    }
     await refreshAll(true);
   } catch (err) { toast(err.message, 'error'); }
 }
@@ -750,7 +1068,7 @@ function openTableEditorDrawer(existing = null) {
       <div class="form-field"><label>更新时间列</label><input class="form-control" name="updateTimeColumn" value="${esc(v.updateTimeColumn || '')}" /></div>
       <div class="form-field"><label>数值校验列</label><input class="form-control" name="checksumNumericColumn" value="${esc(v.checksumNumericColumn || '')}" /></div>
       <div class="form-field full"><label>哈希校验列</label><input class="form-control" name="checksumColumns" value="${esc((v.checksumColumns || []).join(', '))}" /></div>
-      <div class="form-field full"><label>下游物化视图</label><input class="form-control" name="downstreamMaterializedViews" value="${esc((v.downstreamMaterializedViews || []).join(', '))}" /></div>
+      <div class="form-field full"><label>下游宽表</label><input class="form-control" name="downstreamMaterializedViews" value="${esc((v.downstreamMaterializedViews || []).join(', '))}" /></div>
       <div class="form-field"><label>读并发</label><input type="number" class="form-control" name="parallelism" min="1" max="32" value="${v.parallelism || 4}" /></div>
       <div class="form-field"><label>写并发</label><input type="number" class="form-control" name="writeParallelism" min="1" max="16" value="${v.writeParallelism || 2}" /></div>
     </form>
@@ -766,7 +1084,7 @@ function openTableEditorDrawer(existing = null) {
       try {
         await apiJson(`/api/tables/${encodeURIComponent(existing.name)}`, { method: 'DELETE' });
         closeDrawer();
-        goHome();
+        goPage('pipelines');
         toast(`Removed '${existing.name}'`, 'ok');
         await refreshAll(true);
       } catch (err) { toast(err.message, 'error'); }
@@ -804,9 +1122,83 @@ function openTableEditorDrawer(existing = null) {
   };
 }
 
+function openWideEditorDrawer(existing = null) {
+  const isEdit = !!existing;
+  const v = existing || {
+    name: '',
+    kind: 'AsyncMv',
+    description: '',
+    upstreamTables: cachedTables.length > 0 ? [cachedTables[0].name] : [],
+    partitionColumn: 'CREATE_DAY',
+    distributedByColumn: '',
+    gracePeriodSeconds: 60,
+    querySql: 'SELECT\n    date_trunc(o.CREATE_TIME, \'day\') AS CREATE_DAY,\n    o.ORDER_ID,\n    o.QTY\nFROM ods_mfg.ods_mes_work_order o'
+  };
+
+  const body = `
+    <form id="wide-form" class="form-grid">
+      <div class="form-field"><label>宽表名 *</label><input class="form-control" name="name" value="${esc(v.name)}" required placeholder="dws_mes_order_wide" /></div>
+      <div class="form-field"><label>聚合方式 *</label><select class="form-control" name="kind"><option value="AsyncMv" ${v.kind === 'AsyncMv' ? 'selected' : ''}>自动宽表（Doris 异步物化视图）</option><option value="SqlScript" ${v.kind === 'SqlScript' ? 'selected' : ''}>汇总脚本（Doris 加工 SQL）</option></select></div>
+      <div class="form-field full"><label>用途说明</label><input class="form-control" name="description" value="${esc(v.description || '')}" placeholder="例如：把工单表和产品表关联，供看板直接查询" /></div>
+      <div class="form-field full"><label>依赖的同步基表（逗号分隔，基表一更新就自动重算）</label><input class="form-control" name="upstreamTables" value="${esc((v.upstreamTables || []).join(', '))}" placeholder="mes_work_order, mes_product" /></div>
+      <div class="form-field"><label>按天分区列（自动宽表用）</label><input class="form-control" name="partitionColumn" value="${esc(v.partitionColumn || '')}" placeholder="CREATE_DAY" /></div>
+      <div class="form-field"><label>分桶列（留空自动分配）</label><input class="form-control" name="distributedByColumn" value="${esc(v.distributedByColumn || '')}" placeholder="ORDER_ID" /></div>
+      <div class="form-field full"><label>聚合查询 SQL *</label><textarea class="form-control" name="querySql" required>${esc(v.querySql || '')}</textarea></div>
+    </form>
+  `;
+
+  const delBtn = isEdit ? `<button class="btn danger-outline" style="margin-right:auto" id="btn-wed-del">${zh() ? '删除' : 'Delete'}</button>` : '';
+  const footer = `${delBtn}<button class="btn ghost" id="btn-wed-cancel">${zh() ? '取消' : 'Cancel'}</button><button class="btn primary" id="btn-wed-save">${zh() ? '保存' : 'Save'}</button>`;
+  openDrawer(isEdit ? existing.name : (zh() ? '新增宽表' : 'New Wide Table'), 'Apache Doris 4.x', body, footer);
+
+  document.getElementById('btn-wed-cancel').onclick = closeDrawer;
+  if (isEdit) {
+    document.getElementById('btn-wed-del').onclick = async () => {
+      try {
+        await apiJson(`/api/wide-tables/${encodeURIComponent(existing.name)}`, { method: 'DELETE' });
+        closeDrawer();
+        goPage('wide');
+        toast(zh() ? '已删除' : 'Removed', 'ok');
+        await refreshAll(true);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  }
+  document.getElementById('btn-wed-save').onclick = async () => {
+    const fd = new FormData(document.getElementById('wide-form'));
+    const csv = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const payload = {
+      name: String(fd.get('name') || '').trim(),
+      kind: String(fd.get('kind') || 'AsyncMv'),
+      description: String(fd.get('description') || '').trim() || null,
+      upstreamTables: csv(fd.get('upstreamTables')),
+      partitionColumn: String(fd.get('partitionColumn') || '').trim() || null,
+      distributedByColumn: String(fd.get('distributedByColumn') || '').trim() || null,
+      gracePeriodSeconds: existing?.gracePeriodSeconds ?? 60,
+      querySql: String(fd.get('querySql') || '').trim()
+    };
+    try {
+      const url = isEdit ? `/api/wide-tables/${encodeURIComponent(existing.name)}` : '/api/wide-tables';
+      await apiJson(url, { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+      delete cachedWideDdlByName[payload.name];
+      delete cachedWidePreviewByName[payload.name];
+      if (isEdit) delete cachedWideDdlByName[existing.name];
+      closeDrawer();
+      if (isEdit) selectedWideName = payload.name;
+      toast(zh() ? '已保存' : 'Saved', 'ok');
+      await refreshAll(true);
+    } catch (err) { toast(err.message, 'error'); }
+  };
+}
+
 /* ==================== EVENTS ==================== */
-document.getElementById('btn-go-home').onclick = goHome;
-document.getElementById('btn-back-home').onclick = goHome;
+document.getElementById('btn-go-home').onclick = () => goPage('health');
+document.querySelectorAll('.pnav-item').forEach((b) => {
+  b.onclick = () => goPage(b.dataset.page);
+});
+
+document.getElementById('btn-back-pipelines').onclick = () => goPage('pipelines');
+document.getElementById('btn-back-wide').onclick = () => goPage('wide');
+
 document.getElementById('btn-open-tasks').onclick = renderTasksDrawer;
 document.getElementById('btn-open-logs').onclick = renderLogsDrawer;
 document.getElementById('btn-open-config').onclick = renderConfigDrawer;
@@ -819,15 +1211,26 @@ document.getElementById('btn-lang').onclick = async () => {
 
 document.getElementById('btn-clear-source-filter').onclick = () => {
   sourceFilter = null;
-  renderTopology(cachedOverview, cachedConfig);
   renderPipelineList();
 };
 document.getElementById('table-search').oninput = renderPipelineList;
 document.getElementById('btn-add-table').onclick = () => openTableEditorDrawer(null);
+document.getElementById('btn-add-wide').onclick = () => openWideEditorDrawer(null);
 
 document.getElementById('btn-detail-inc').onclick = () => selectedTableName && startTask('sync-inc', selectedTableName);
 document.getElementById('btn-detail-inspect-heal').onclick = () => selectedTableName && startTask('inspect-heal', selectedTableName);
 document.getElementById('btn-detail-more').onclick = (e) => { e.stopPropagation(); openDetailMenu(e.currentTarget); };
+
+document.getElementById('btn-wide-primary').onclick = (e) => {
+  if (!selectedWideName) return;
+  const act = e.currentTarget.dataset.action || 'wide-run';
+  startTask(act, selectedWideName);
+};
+document.getElementById('btn-wide-edit').onclick = () => {
+  const w = cachedWideTables.find((x) => x.name === selectedWideName);
+  if (w) openWideEditorDrawer(w);
+};
+document.getElementById('btn-wide-more').onclick = (e) => { e.stopPropagation(); openWideMenu(e.currentTarget); };
 
 document.getElementById('detail-menu').onclick = (e) => {
   const btn = e.target.closest('[data-dm]');
@@ -841,15 +1244,42 @@ document.getElementById('detail-menu').onclick = (e) => {
   else if (act === 'edit') openTableEditorDrawer(cachedTables.find((x) => x.name === selectedTableName));
 };
 
+document.getElementById('wide-menu').onclick = async (e) => {
+  const btn = e.target.closest('[data-wm]');
+  if (!btn || !selectedWideName) return;
+  const act = btn.dataset.wm;
+  closeWideMenu();
+  if (act === 'deploy') startTask('wide-deploy', selectedWideName);
+  else if (act === 'recreate') startTask('wide-recreate', selectedWideName);
+  else if (act === 'doris-status') {
+    try {
+      cachedDorisMvStatus = await apiJson('/api/wide-tables/doris-status');
+      wideTab = 'runs';
+      document.querySelectorAll('#view-wide-detail .dtab').forEach((b) => b.classList.toggle('active', b.dataset.wtab === 'runs'));
+      renderWideDetail();
+      toast(zh() ? `已获取 Doris 侧 ${cachedDorisMvStatus.items.length} 个宽表状态` : `Loaded ${cachedDorisMvStatus.items.length} MV(s)`, 'ok');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+};
+
 document.addEventListener('click', (e) => {
   if (!e.target.closest('#detail-menu') && !e.target.closest('#btn-detail-more')) closeDetailMenu();
+  if (!e.target.closest('#wide-menu') && !e.target.closest('#btn-wide-more')) closeWideMenu();
 });
 
-document.querySelectorAll('.dtab').forEach((btn) => {
+document.querySelectorAll('#view-pipeline-detail .dtab').forEach((btn) => {
   btn.onclick = () => {
     detailTab = btn.dataset.dtab;
-    document.querySelectorAll('.dtab').forEach((x) => x.classList.toggle('active', x === btn));
+    document.querySelectorAll('#view-pipeline-detail .dtab').forEach((x) => x.classList.toggle('active', x === btn));
     renderPipelineDetail();
+  };
+});
+
+document.querySelectorAll('#view-wide-detail .dtab').forEach((btn) => {
+  btn.onclick = () => {
+    wideTab = btn.dataset.wtab;
+    document.querySelectorAll('#view-wide-detail .dtab').forEach((x) => x.classList.toggle('active', x === btn));
+    renderWideDetail();
   };
 });
 

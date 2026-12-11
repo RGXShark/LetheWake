@@ -124,6 +124,7 @@ public static class LetheWakeWebApp
                     ? cfg.Doris.BeHttpEndpoints
                     : cfg.Doris.FeHttpEndpoints,
                 tableCount = cfg.Tables.Count,
+                wideTableCount = cfg.WideTables.Count,
                 sourceCount = cfg.Sources.Count,
                 watermarkCount = watermarks.Count,
                 recentLoadedRows = syncHistory.Sum(x => x.RowsLoaded),
@@ -437,6 +438,32 @@ public static class LetheWakeWebApp
         endpoints.MapPost("/api/tasks/run", (RunTaskRequest req) =>
         {
             var cfg = configStore.Current;
+            var action = (req.Action ?? string.Empty).ToLowerInvariant();
+
+            if (action is "wide-run" or "wide-deploy" or "wide-recreate")
+            {
+                var wt = string.IsNullOrWhiteSpace(req.TableName) ? null : FindWideTable(cfg, req.TableName);
+                if (wt is null)
+                {
+                    return Results.BadRequest(new { error = $"Wide table '{req.TableName}' not found." });
+                }
+
+                var task = taskManager.Start(action, wt.Name, async ct =>
+                {
+                    var report = action == "wide-run"
+                        ? await engine.ExecuteWideTableAsync(cfg, wt, ct)
+                        : await engine.DeployWideTableAsync(cfg, wt, recreate: action == "wide-recreate", ct);
+
+                    if (!report.Succeeded)
+                    {
+                        throw new InvalidOperationException(report.ErrorMessage ?? "Wide table operation failed.");
+                    }
+
+                    return report.Message ?? "OK";
+                });
+                return Results.Accepted("/api/tasks", task);
+            }
+
             var targetTables = string.IsNullOrWhiteSpace(req.TableName)
                 ? cfg.Tables.ToList()
                 : cfg.Tables.Where(t => t.Name.Equals(req.TableName, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -447,7 +474,6 @@ public static class LetheWakeWebApp
             }
 
             var targetLabel = string.IsNullOrWhiteSpace(req.TableName) ? $"ALL ({targetTables.Count})" : targetTables[0].Name;
-            var action = (req.Action ?? string.Empty).ToLowerInvariant();
 
             switch (action)
             {
@@ -637,6 +663,176 @@ public static class LetheWakeWebApp
                 return Results.BadRequest(new { error = ex.Message });
             }
         });
+
+        // ==================== DORIS WIDE-TABLE STEWARD ENDPOINTS ====================
+        endpoints.MapGet("/api/wide-tables", async (bool? includeDorisStatus, CancellationToken ct) =>
+        {
+            var cfg = configStore.Current;
+            await stateStore.InitializeAsync(ct);
+            var runs = await stateStore.GetRecentWideTableReportsAsync(null, 100, ct);
+            var latestByName = runs
+                .GroupBy(r => r.WideTableName, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            Dictionary<string, DorisMaterializedViewStatus> liveMap = new(StringComparer.OrdinalIgnoreCase);
+            if (includeDorisStatus == true)
+            {
+                try
+                {
+                    var live = await engine.ListDorisMaterializedViewsAsync(cfg, ct);
+                    foreach (var mv in live)
+                    {
+                        liveMap[mv.Name] = mv;
+                    }
+                }
+                catch
+                {
+                    // Doris might be unreachable during offline preview; return configured metadata gracefully.
+                }
+            }
+
+            var items = cfg.WideTables.Select(w =>
+            {
+                latestByName.TryGetValue(w.Name, out var latest);
+                liveMap.TryGetValue(w.Name, out var dorisStatus);
+                return new
+                {
+                    w.Name,
+                    Kind = w.Kind.ToString(),
+                    w.Description,
+                    w.UpstreamTables,
+                    w.PartitionColumn,
+                    w.DistributedByColumn,
+                    w.GracePeriodSeconds,
+                    w.QuerySql,
+                    LatestRun = latest,
+                    DorisStatus = dorisStatus
+                };
+            }).ToList();
+
+            return Results.Ok(items);
+        });
+
+        endpoints.MapPost("/api/wide-tables", async (WideTableConfig body, CancellationToken ct) =>
+        {
+            try
+            {
+                var saved = await configStore.UpsertWideTableAsync(body, originalName: null, ct);
+                return Results.Ok(saved);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        endpoints.MapPut("/api/wide-tables/{name}", async (string name, WideTableConfig body, CancellationToken ct) =>
+        {
+            try
+            {
+                var saved = await configStore.UpsertWideTableAsync(body, originalName: name, ct);
+                return Results.Ok(saved);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        endpoints.MapDelete("/api/wide-tables/{name}", async (string name, CancellationToken ct) =>
+        {
+            var deleted = await configStore.DeleteWideTableAsync(name, ct);
+            return deleted ? Results.Ok(new { deleted = true, name }) : Results.NotFound(new { error = $"Wide table '{name}' not found." });
+        });
+
+        endpoints.MapGet("/api/wide-tables/{name}/ddl", (string name) =>
+        {
+            var cfg = configStore.Current;
+            var wt = FindWideTable(cfg, name);
+            if (wt is null)
+            {
+                return Results.NotFound(new { error = $"Wide table '{name}' not found." });
+            }
+
+            try
+            {
+                var ddl = wt.Kind == WideTableKind.AsyncMv
+                    ? DorisSqlWriter.WriteCreateAsyncMaterializedViewDdl(cfg.Doris.Database, wt)
+                    : wt.QuerySql;
+                return Results.Ok(new { name = wt.Name, kind = wt.Kind.ToString(), ddl });
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        endpoints.MapGet("/api/wide-tables/{name}/preview", async (string name, int? limit, CancellationToken ct) =>
+        {
+            var cfg = configStore.Current;
+            var wt = FindWideTable(cfg, name);
+            if (wt is null)
+            {
+                return Results.NotFound(new { error = $"Wide table '{name}' not found." });
+            }
+
+            try
+            {
+                var result = await engine.PreviewWideTableAsync(cfg, wt, Math.Clamp(limit ?? 20, 1, 100), ct);
+                return Results.Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        endpoints.MapPost("/api/wide-tables/{name}/deploy", async (string name, bool? recreate, CancellationToken ct) =>
+        {
+            var cfg = configStore.Current;
+            var wt = FindWideTable(cfg, name);
+            if (wt is null)
+            {
+                return Results.NotFound(new { error = $"Wide table '{name}' not found." });
+            }
+
+            var report = await engine.DeployWideTableAsync(cfg, wt, recreate == true, ct);
+            return Results.Ok(report);
+        });
+
+        endpoints.MapPost("/api/wide-tables/{name}/run", async (string name, CancellationToken ct) =>
+        {
+            var cfg = configStore.Current;
+            var wt = FindWideTable(cfg, name);
+            if (wt is null)
+            {
+                return Results.NotFound(new { error = $"Wide table '{name}' not found." });
+            }
+
+            var report = await engine.ExecuteWideTableAsync(cfg, wt, ct);
+            return Results.Ok(report);
+        });
+
+        endpoints.MapGet("/api/wide-tables/doris-status", async (CancellationToken ct) =>
+        {
+            var cfg = configStore.Current;
+            try
+            {
+                var items = await engine.ListDorisMaterializedViewsAsync(cfg, ct);
+                return Results.Ok(new { database = cfg.Doris.Database, items });
+            }
+            catch (Exception ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        endpoints.MapGet("/api/history/wide-tables", async (string? name, int? limit, CancellationToken ct) =>
+        {
+            await stateStore.InitializeAsync(ct);
+            var rows = await stateStore.GetRecentWideTableReportsAsync(name, Math.Clamp(limit ?? 50, 1, 200), ct);
+            return Results.Ok(rows);
+        });
     }
 
     public static IReadOnlyList<ISourceAdapter> BuildCompiledAdapters(out IReadOnlyList<string> names)
@@ -657,6 +853,9 @@ public static class LetheWakeWebApp
 
     private static TableSyncConfig? FindTable(LetheWakeConfig config, string name) =>
         config.Tables.FirstOrDefault(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    private static WideTableConfig? FindWideTable(LetheWakeConfig config, string name) =>
+        config.WideTables.FirstOrDefault(w => w.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     public sealed record RunTaskRequest(string Action, string? TableName = null, string? PartitionDay = null);
 }

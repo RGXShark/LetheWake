@@ -240,6 +240,39 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 var testAlert = await http.PostAsync("/api/alerts/test", null);
                 testAlert.EnsureSuccessStatusCode();
 
+                // Wide-table steward endpoints: create, preview DDL, deploy, run, query Doris MV status
+                var newWide = new WideTableConfig
+                {
+                    Name = "dws_mes_order_wide",
+                    Kind = WideTableKind.AsyncMv,
+                    Description = "Synthetic MES wide table",
+                    UpstreamTables = ["mes_work_order"],
+                    PartitionColumn = "CREATE_DAY",
+                    DistributedByColumn = "ORDER_ID",
+                    QuerySql = "SELECT date_trunc(CREATE_TIME, 'day') AS CREATE_DAY, ORDER_ID, QTY FROM ods_mfg.ods_mes_work_order"
+                };
+                var createWideResp = await http.PostAsJsonAsync("/api/wide-tables", newWide);
+                createWideResp.EnsureSuccessStatusCode();
+
+                var wideDdlResp = await http.GetFromJsonAsync<JsonElement>("/api/wide-tables/dws_mes_order_wide/ddl");
+                Assert.Contains("CREATE MATERIALIZED VIEW IF NOT EXISTS `ods_mfg`.`dws_mes_order_wide`", wideDdlResp.GetProperty("ddl").GetString());
+
+                var deployWideResp = await http.PostAsync("/api/wide-tables/dws_mes_order_wide/deploy", null);
+                deployWideResp.EnsureSuccessStatusCode();
+                var deployWideJson = await deployWideResp.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.True(deployWideJson.GetProperty("succeeded").GetBoolean());
+
+                var runWideResp = await http.PostAsync("/api/wide-tables/dws_mes_order_wide/run", null);
+                runWideResp.EnsureSuccessStatusCode();
+                var runWideJson = await runWideResp.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.True(runWideJson.GetProperty("succeeded").GetBoolean());
+
+                var mvStatusResp = await http.GetFromJsonAsync<JsonElement>("/api/wide-tables/doris-status");
+                Assert.True(mvStatusResp.GetProperty("items").GetArrayLength() >= 1);
+
+                var widePreviewResp = await http.GetFromJsonAsync<JsonElement>("/api/wide-tables/dws_mes_order_wide/preview?limit=5");
+                Assert.True(widePreviewResp.GetProperty("rows").GetArrayLength() >= 1);
+
                 var history = await http.GetFromJsonAsync<JsonElement>("/api/history/sync?limit=10");
                 Assert.True(history.GetArrayLength() >= 3);
                 var webCallsMs = sw.Elapsed.TotalMilliseconds;
@@ -426,6 +459,12 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             throw new NotSupportedException();
         public Task RefreshMaterializedViewsAsync(DorisSinkConfig sink, IReadOnlyList<string> materializedViews, CancellationToken ct) =>
             Task.CompletedTask;
+        public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DorisMaterializedViewStatus>>([]);
+        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+        public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
+        public Task<WideTablePreviewResult> PreviewWideTableAsync(DorisSinkConfig sink, string wideTableName, int limit, CancellationToken ct) =>
+            Task.FromResult(new WideTablePreviewResult(wideTableName, [], []));
     }
 
     private sealed record DorisStoredRow(long OrderId, DateTime CreateTime, DateTime UpdateTime, decimal Qty, string Status);
@@ -711,6 +750,31 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
 
             return Task.CompletedTask;
         }
+
+        public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct)
+        {
+            IReadOnlyList<DorisMaterializedViewStatus> list =
+            [
+                new DorisMaterializedViewStatus(
+                    "dws_mes_order_wide",
+                    sink.Database,
+                    "NORMAL",
+                    true,
+                    "AUTO",
+                    "SUCCESS",
+                    DateTimeOffset.UtcNow.ToString("O"),
+                    "0.25s",
+                    null)
+            ];
+            return Task.FromResult(list);
+        }
+
+        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+
+        public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
+
+        public Task<WideTablePreviewResult> PreviewWideTableAsync(DorisSinkConfig sink, string wideTableName, int limit, CancellationToken ct) =>
+            Task.FromResult(new WideTablePreviewResult(wideTableName, ["CREATE_DAY", "ORDER_ID", "QTY"], [["2026-12-11", 1, 100]]));
     }
 
     /// <summary>

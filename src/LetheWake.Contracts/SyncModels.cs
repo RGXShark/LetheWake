@@ -45,6 +45,12 @@ public enum WatchdogHealthStatus
     ConsecutiveFailures
 }
 
+public enum WideTableKind
+{
+    AsyncMv,
+    SqlScript
+}
+
 public enum RowOperation : byte
 {
     Upsert = 0,
@@ -135,6 +141,11 @@ public sealed record LetheWakeConfig
     public Dictionary<string, SourceConnectionConfig> Sources { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public DorisSinkConfig Doris { get; init; } = new();
     public List<TableSyncConfig> Tables { get; init; } = [];
+    /// <summary>
+    /// Doris-side wide tables (Async Materialized Views or multi-step Doris ELT SQL scripts) orchestrated by LetheWake.
+    /// All computation runs inside Apache Doris 4.x, never in LetheWake memory.
+    /// </summary>
+    public List<WideTableConfig> WideTables { get; init; } = [];
     public InspectionConfig Inspection { get; init; } = new();
     public AlertConfig Alerts { get; init; } = new();
     public LoggingConfig Logging { get; init; } = new();
@@ -209,6 +220,33 @@ public sealed record TableSyncConfig
     public int MaxBatchBytes { get; init; } = 32 * 1024 * 1024;
     public int LookbackSeconds { get; init; } = 120;
     public List<string> DownstreamMaterializedViews { get; init; } = [];
+}
+
+/// <summary>
+/// Declarative Doris 4.x wide-table definition orchestrated by LetheWake (Async MV or Doris-side SQL script).
+/// </summary>
+public sealed record WideTableConfig
+{
+    public string Name { get; init; } = string.Empty;
+    public WideTableKind Kind { get; init; } = WideTableKind.AsyncMv;
+    public string? Description { get; init; }
+    /// <summary>
+    /// Upstream LetheWake base table names whose sync/heal automatically triggers this wide table.
+    /// </summary>
+    public List<string> UpstreamTables { get; init; } = [];
+    /// <summary>
+    /// Optional partition column for Doris Async Materialized View (e.g. CREATE_DAY).
+    /// </summary>
+    public string? PartitionColumn { get; init; }
+    /// <summary>
+    /// Optional hash distribution column (e.g. ORDER_ID). Omit to use RANDOM distribution.
+    /// </summary>
+    public string? DistributedByColumn { get; init; }
+    public int GracePeriodSeconds { get; init; } = 60;
+    /// <summary>
+    /// For AsyncMv: the SELECT ... query body. For SqlScript: semicolon-separated Doris ELT SQL statements.
+    /// </summary>
+    public string QuerySql { get; init; } = string.Empty;
 }
 
 public sealed record InspectionConfig
@@ -363,3 +401,28 @@ public sealed record WatchdogEvaluation(
     bool IsRecovery,
     bool ShouldPingDeadMansSwitch,
     WatchdogMonitorState NextState);
+
+public sealed record DorisMaterializedViewStatus(
+    string Name,
+    string Database,
+    string State,
+    bool SyncWithBaseTable,
+    string RefreshType,
+    string? LastRefreshState,
+    string? LastRefreshTime,
+    string? LastRefreshDuration,
+    string? ErrorMessage);
+
+public sealed record WideTableRunReport(
+    string WideTableName,
+    string Action,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset FinishedAtUtc,
+    bool Succeeded,
+    string? Message = null,
+    string? ErrorMessage = null);
+
+public sealed record WideTablePreviewResult(
+    string WideTableName,
+    IReadOnlyList<string> Columns,
+    IReadOnlyList<object?[]> Rows);

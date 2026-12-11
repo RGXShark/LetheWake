@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -100,6 +101,17 @@ public sealed class SqliteStateStore : IStateStore
                 healed_count     INTEGER NOT NULL,
                 details_json     TEXT NOT NULL,
                 succeeded        INTEGER NOT NULL,
+                error_message    TEXT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wide_table_run_history (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                wide_table_name  TEXT NOT NULL,
+                action           TEXT NOT NULL,
+                started_at_utc   TEXT NOT NULL,
+                finished_at_utc  TEXT NOT NULL,
+                succeeded        INTEGER NOT NULL,
+                message          TEXT NULL,
                 error_message    TEXT NULL
             );
             """;
@@ -349,6 +361,76 @@ public sealed class SqliteStateStore : IStateStore
         cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
         cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task SaveWideTableReportAsync(WideTableRunReport report, CancellationToken ct)
+    {
+        const string sql = """
+            INSERT INTO wide_table_run_history
+                (wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message)
+            VALUES
+                ($name, $action, $start, $finish, $ok, $msg, $err)
+            """;
+
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqliteCommand(sql, conn);
+        cmd.Parameters.AddWithValue("$name", report.WideTableName);
+        cmd.Parameters.AddWithValue("$action", report.Action);
+        cmd.Parameters.AddWithValue("$start", report.StartedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$finish", report.FinishedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
+        cmd.Parameters.AddWithValue("$msg", report.Message ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<WideTableRunReport>> GetRecentWideTableReportsAsync(
+        string? wideTableName,
+        int limit,
+        CancellationToken ct)
+    {
+        var bounded = Math.Clamp(limit, 1, 500);
+        var hasFilter = !string.IsNullOrWhiteSpace(wideTableName);
+        var sql = hasFilter
+            ? """
+              SELECT wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message
+              FROM wide_table_run_history
+              WHERE wide_table_name = $name
+              ORDER BY id DESC
+              LIMIT $limit
+              """
+            : """
+              SELECT wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message
+              FROM wide_table_run_history
+              ORDER BY id DESC
+              LIMIT $limit
+              """;
+
+        var results = new List<WideTableRunReport>();
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqliteCommand(sql, conn);
+        if (hasFilter)
+        {
+            cmd.Parameters.AddWithValue("$name", wideTableName);
+        }
+
+        cmd.Parameters.AddWithValue("$limit", bounded);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            results.Add(new WideTableRunReport(
+                WideTableName: reader.GetString(0),
+                Action: reader.GetString(1),
+                StartedAtUtc: DateTimeOffset.Parse(reader.GetString(2), CultureInfo.InvariantCulture),
+                FinishedAtUtc: DateTimeOffset.Parse(reader.GetString(3), CultureInfo.InvariantCulture),
+                Succeeded: reader.GetInt32(4) != 0,
+                Message: reader.IsDBNull(5) ? null : reader.GetString(5),
+                ErrorMessage: reader.IsDBNull(6) ? null : reader.GetString(6)));
+        }
+
+        return results;
     }
 
     private static async Task EnsureSchemaFingerprintColumnAsync(SqliteConnection conn, CancellationToken ct)

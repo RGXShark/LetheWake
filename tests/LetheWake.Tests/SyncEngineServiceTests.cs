@@ -446,5 +446,15 @@ public sealed class SyncEngineServiceTests
             RefreshedMvs.AddRange(materializedViews);
             return Task.CompletedTask;
         }
+
+        public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DorisMaterializedViewStatus>>([]);
+
+        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+
+        public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
+
+        public Task<WideTablePreviewResult> PreviewWideTableAsync(DorisSinkConfig sink, string wideTableName, int limit, CancellationToken ct) =>
+            Task.FromResult(new WideTablePreviewResult(wideTableName, [], []));
     }
 }

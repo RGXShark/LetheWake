@@ -205,6 +205,124 @@ public static class DorisSqlWriter
         return sb.ToString();
     }
 
+    public static SqlStatement WriteListMaterializedViews(string database)
+    {
+        var db = NameGuard.ValidateIdentifier(database, nameof(database));
+        return new SqlStatement(
+            "SELECT Name, State, SyncWithBaseTable, RefreshType, LastRefreshState, LastRefreshTime, LastRefreshDuration, ErrorMsg FROM mv_infos(\"database\" = @db)",
+            [new SqlParam("@db", db)]);
+    }
+
+    public static string WriteDropMaterializedView(string database, string materializedViewName)
+    {
+        var qualifiedMv = FormatObject(database, materializedViewName);
+        return $"DROP MATERIALIZED VIEW IF EXISTS {qualifiedMv}";
+    }
+
+    public static SqlStatement WritePreviewWideTable(string database, string wideTableName, int limit)
+    {
+        var qualified = FormatObject(database, wideTableName);
+        var bounded = Math.Clamp(limit, 1, 100);
+        return new SqlStatement($"SELECT * FROM {qualified} LIMIT @limit", [new SqlParam("@limit", bounded)]);
+    }
+
+    public static string WriteCreateAsyncMaterializedViewDdl(string database, WideTableConfig wideTable)
+    {
+        ArgumentNullException.ThrowIfNull(wideTable);
+        var qualifiedMv = FormatObject(database, wideTable.Name);
+        var query = (wideTable.QuerySql ?? string.Empty).Trim().TrimEnd(';').Trim();
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            throw new ArgumentException($"Wide table '{wideTable.Name}' requires a non-empty SELECT QuerySql.");
+        }
+
+        var grace = Math.Clamp(wideTable.GracePeriodSeconds, 0, 86400);
+        var sb = new StringBuilder();
+        sb.AppendLine($"CREATE MATERIALIZED VIEW IF NOT EXISTS {qualifiedMv}");
+        sb.AppendLine("BUILD IMMEDIATE");
+        sb.AppendLine("REFRESH AUTO ON MANUAL");
+
+        if (!string.IsNullOrWhiteSpace(wideTable.PartitionColumn))
+        {
+            var partCol = NameGuard.QuoteBacktick(wideTable.PartitionColumn, "partition column");
+            sb.AppendLine($"PARTITION BY ({partCol})");
+        }
+
+        if (!string.IsNullOrWhiteSpace(wideTable.DistributedByColumn))
+        {
+            var hashCol = NameGuard.QuoteBacktick(wideTable.DistributedByColumn, "distributed column");
+            sb.AppendLine($"DISTRIBUTED BY HASH({hashCol}) BUCKETS AUTO");
+        }
+        else
+        {
+            sb.AppendLine("DISTRIBUTED BY RANDOM BUCKETS AUTO");
+        }
+
+        sb.AppendLine("PROPERTIES (");
+        sb.AppendLine($"    \"grace_period\" = \"{grace}\"");
+        sb.AppendLine(")");
+        sb.AppendLine("AS");
+        sb.Append(query);
+        sb.Append(';');
+        return sb.ToString();
+    }
+
+    public static IReadOnlyList<string> SplitSqlStatements(string script)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(script))
+        {
+            return list;
+        }
+
+        var sb = new StringBuilder();
+        var inSingleQuote = false;
+        var inDoubleQuote = false;
+        var inBacktick = false;
+
+        for (var i = 0; i < script.Length; i++)
+        {
+            var c = script[i];
+            if (c == '\'' && !inDoubleQuote && !inBacktick)
+            {
+                inSingleQuote = !inSingleQuote;
+                sb.Append(c);
+            }
+            else if (c == '"' && !inSingleQuote && !inBacktick)
+            {
+                inDoubleQuote = !inDoubleQuote;
+                sb.Append(c);
+            }
+            else if (c == '`' && !inSingleQuote && !inDoubleQuote)
+            {
+                inBacktick = !inBacktick;
+                sb.Append(c);
+            }
+            else if (c == ';' && !inSingleQuote && !inDoubleQuote && !inBacktick)
+            {
+                var stmt = sb.ToString().Trim();
+                if (!string.IsNullOrWhiteSpace(stmt))
+                {
+                    list.Add(stmt);
+                }
+
+                sb.Clear();
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        var tail = sb.ToString().Trim();
+        if (!string.IsNullOrWhiteSpace(tail))
+        {
+            list.Add(tail);
+        }
+
+        return list;
+    }
+
     private static string MapToDorisType(ColumnSchema column)
     {
         return column.CanonicalType switch

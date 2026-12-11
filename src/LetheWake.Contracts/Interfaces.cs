@@ -97,6 +97,26 @@ public interface IDorisSink
         DorisSinkConfig sink,
         IReadOnlyList<string> materializedViews,
         CancellationToken ct);
+
+    Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(
+        DorisSinkConfig sink,
+        CancellationToken ct);
+
+    Task ExecuteDorisSqlAsync(
+        DorisSinkConfig sink,
+        string sql,
+        CancellationToken ct);
+
+    Task DropMaterializedViewIfExistsAsync(
+        DorisSinkConfig sink,
+        string materializedViewName,
+        CancellationToken ct);
+
+    Task<WideTablePreviewResult> PreviewWideTableAsync(
+        DorisSinkConfig sink,
+        string wideTableName,
+        int limit,
+        CancellationToken ct);
 }
 
 public interface IStateStore
@@ -124,6 +144,10 @@ public interface IStateStore
     Task<IReadOnlyList<SyncRunReport>> GetRecentSyncReportsAsync(string? tableName, int limit, CancellationToken ct);
 
     Task<IReadOnlyList<InspectionReport>> GetRecentInspectionReportsAsync(string? tableName, int limit, CancellationToken ct);
+
+    Task SaveWideTableReportAsync(WideTableRunReport report, CancellationToken ct);
+
+    Task<IReadOnlyList<WideTableRunReport>> GetRecentWideTableReportsAsync(string? wideTableName, int limit, CancellationToken ct);
 }
 
 public interface IAlertNotifier
@@ -186,5 +210,26 @@ public interface ISyncEngineService
     Task RefreshMaterializedViewsAsync(
         LetheWakeConfig config,
         IReadOnlyList<string> materializedViews,
+        CancellationToken ct);
+
+    Task<IReadOnlyList<DorisMaterializedViewStatus>> ListDorisMaterializedViewsAsync(
+        LetheWakeConfig config,
+        CancellationToken ct);
+
+    Task<WideTableRunReport> DeployWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        bool recreate,
+        CancellationToken ct);
+
+    Task<WideTableRunReport> ExecuteWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        CancellationToken ct);
+
+    Task<WideTablePreviewResult> PreviewWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        int limit,
         CancellationToken ct);
 }

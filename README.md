@@ -392,6 +392,8 @@ lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--
 | `GET /api/history/sync` · `inspect` | 同步历史与巡检差异记录（支持按表与失败过滤） |
 | `GET /api/logs` | 在线查看主进程 / 看门狗 / Web 日志（支持级别与关键词过滤） |
 | `POST /api/watchdog/check` · `POST /api/alerts/test` | 执行 Watchdog 状态自检与发送测试 Webhook 告警 |
+| `GET/POST/PUT/DELETE /api/wide-tables` | 管理 Doris 4.x 宽表视图（异步物化视图 `AsyncMv` 与多步 Doris SQL `SqlScript`） |
+| `GET /api/wide-tables/{name}/ddl` · `POST .../deploy` · `.../run` | 生成 Doris 4.x 建视图 DDL、一键部署到 Doris、触发刷新并查询集群实时 `mv_infos` 状态 |
 
 ---
 

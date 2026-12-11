@@ -164,6 +164,85 @@ public sealed partial class ConfigDocumentStore
         return true;
     }
 
+    public async Task<WideTableConfig> UpsertWideTableAsync(WideTableConfig incoming, string? originalName, CancellationToken ct)
+    {
+        ValidateWideTable(incoming);
+
+        LetheWakeConfig next;
+        lock (_gate)
+        {
+            var updated = _current.WideTables.ToList();
+            var matchKey = string.IsNullOrWhiteSpace(originalName) ? incoming.Name : originalName;
+            var existingIdx = updated.FindIndex(w => w.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase));
+
+            if (existingIdx >= 0)
+            {
+                if (!incoming.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase) &&
+                    updated.Any(w => w.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new ArgumentException($"Another wide table named '{incoming.Name}' already exists.");
+                }
+
+                updated[existingIdx] = incoming;
+            }
+            else
+            {
+                if (updated.Any(w => w.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new ArgumentException($"Wide table '{incoming.Name}' already exists.");
+                }
+
+                updated.Add(incoming);
+            }
+
+            next = _current with { WideTables = updated };
+            _current = next;
+        }
+
+        await PersistIfConfiguredAsync(next, ct);
+        return incoming;
+    }
+
+    public async Task<bool> DeleteWideTableAsync(string name, CancellationToken ct)
+    {
+        LetheWakeConfig? next = null;
+        lock (_gate)
+        {
+            var updated = _current.WideTables.ToList();
+            var removed = updated.RemoveAll(w => w.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (removed == 0)
+            {
+                return false;
+            }
+
+            next = _current with { WideTables = updated };
+            _current = next;
+        }
+
+        await PersistIfConfiguredAsync(next, ct);
+        return true;
+    }
+
+    private static void ValidateWideTable(WideTableConfig wt)
+    {
+        NameGuard.ValidateIdentifier(wt.Name, nameof(wt.Name));
+
+        if (!string.IsNullOrWhiteSpace(wt.PartitionColumn))
+        {
+            NameGuard.ValidateIdentifier(wt.PartitionColumn, nameof(wt.PartitionColumn));
+        }
+
+        if (!string.IsNullOrWhiteSpace(wt.DistributedByColumn))
+        {
+            NameGuard.ValidateIdentifier(wt.DistributedByColumn, nameof(wt.DistributedByColumn));
+        }
+
+        if (string.IsNullOrWhiteSpace(wt.QuerySql))
+        {
+            throw new ArgumentException("QuerySql is required for a Doris wide table.");
+        }
+    }
+
     private static void ValidateTable(TableSyncConfig table)
     {
         if (string.IsNullOrWhiteSpace(table.Name))

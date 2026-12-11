@@ -119,5 +119,19 @@
       "LookbackSeconds": 120,
       "DownstreamMaterializedViews": []
     }
+  ],
+  "WideTables": [
+    {
+      "Name": "dws_mes_order_wide",
+      "Kind": "AsyncMv",
+      "Description": "MES 工单生产宽表（由 Apache Doris 4.x 异步物化视图按分区增量计算）",
+      "UpstreamTables": [
+        "mes_work_order"
+      ],
+      "PartitionColumn": "CREATE_DAY",
+      "DistributedByColumn": "ORDER_ID",
+      "GracePeriodSeconds": 60,
+      "QuerySql": "SELECT\n    date_trunc(o.CREATE_TIME, 'day') AS CREATE_DAY,\n    o.ORDER_ID,\n    o.CREATE_TIME,\n    o.UPDATE_TIME,\n    o.PRODUCT_ID,\n    o.LINE_ID,\n    o.QTY,\n    o.STATUS\nFROM ods_mfg.ods_mes_work_order o"
+    }
   ]
 }

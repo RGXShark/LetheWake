@@ -7,14 +7,30 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Single-Row Swiss Top Rule -->
+  <!-- Single-Row Swiss Top Rule with 3 Dedicated Top-Level Pages -->
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand-group" id="btn-go-home" role="button" tabindex="0">
-        <span class="brand-square" aria-hidden="true"></span>
-        <span class="brand-title">LETHEWAKE</span>
-        <span class="brand-sep">/</span>
-        <span class="brand-project" id="top-project">-</span>
+      <div class="topbar-left">
+        <div class="brand-group" id="btn-go-home" role="button" tabindex="0">
+          <span class="brand-square" aria-hidden="true"></span>
+          <span class="brand-title">LETHEWAKE</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-project" id="top-project">-</span>
+        </div>
+
+        <nav class="primary-nav" aria-label="Pages">
+          <button class="pnav-item active" data-page="health" id="pnav-health">
+            <span class="pnav-num">01</span><span id="lbl-pnav-health">链路状态</span>
+          </button>
+          <button class="pnav-item" data-page="pipelines" id="pnav-pipelines">
+            <span class="pnav-num">02</span><span id="lbl-pnav-pipelines">同步管道</span>
+            <span class="pnav-count" id="pnav-count-pipes">0</span>
+          </button>
+          <button class="pnav-item" data-page="wide" id="pnav-wide">
+            <span class="pnav-num">03</span><span id="lbl-pnav-wide">宽表视图</span>
+            <span class="pnav-count" id="pnav-count-wide">0</span>
+          </button>
+        </nav>
       </div>
 
       <nav class="topbar-tools" aria-label="Utilities">
@@ -33,82 +49,82 @@
   </header>
 
   <main class="stage">
-    <!-- ==================== LEVEL 1: HOME ==================== -->
-    <section id="view-home" class="view active">
-      <!-- 01. Health Topology -->
-      <section class="block">
-        <div class="block-head">
-          <div class="block-title">
-            <span class="swiss-num">01</span>
-            <h1 id="lbl-health">链路状态</h1>
-          </div>
-          <div class="block-right">
-            <span class="quiet-meta" id="health-checked-at"></span>
-            <button class="btn sm" id="btn-check-conn">测连通</button>
-          </div>
+    <!-- ==================== PAGE 01: HEALTH TOPOLOGY ==================== -->
+    <section id="view-health" class="view active">
+      <div class="block-head">
+        <div class="block-title">
+          <span class="swiss-num">01</span>
+          <h1 id="lbl-health">链路状态</h1>
         </div>
+        <div class="block-right">
+          <span class="quiet-meta" id="health-checked-at"></span>
+          <button class="btn sm primary" id="btn-check-conn">测连通</button>
+        </div>
+      </div>
 
-        <div class="health-frame">
-          <div class="topology">
-            <div class="topo-col" id="topo-sources"></div>
+      <div class="health-frame">
+        <div class="topology">
+          <div class="topo-col" id="topo-sources"></div>
 
-            <div class="topo-wire" aria-hidden="true">
-              <svg viewBox="0 0 48 12" width="44" height="12">
-                <line x1="0" y1="6" x2="40" y2="6" stroke="currentColor" stroke-width="1.2" />
-                <polygon points="39,2.5 46,6 39,9.5" fill="currentColor" />
-              </svg>
-            </div>
+          <div class="topo-wire" aria-hidden="true">
+            <svg viewBox="0 0 48 12" width="44" height="12">
+              <line x1="0" y1="6" x2="40" y2="6" stroke="currentColor" stroke-width="1.2" />
+              <polygon points="39,2.5 46,6 39,9.5" fill="currentColor" />
+            </svg>
+          </div>
 
-            <div class="topo-col">
-              <div class="topo-node engine-node" id="topo-engine-node">
-                <div class="node-top">
-                  <span class="sq-dot warn" id="topo-daemon-dot"></span>
-                  <span class="node-title">LetheWake</span>
-                  <span class="node-code" id="topo-daemon-tag">-</span>
-                </div>
-                <div class="node-stats" id="topo-engine-metrics">0 管道 · 0 失败 · 0 差异</div>
+          <div class="topo-col">
+            <div class="topo-node engine-node" id="topo-engine-node">
+              <div class="node-top">
+                <span class="sq-dot warn" id="topo-daemon-dot"></span>
+                <span class="node-title">LetheWake</span>
+                <span class="node-code" id="topo-daemon-tag">-</span>
               </div>
+              <div class="node-stats" id="topo-engine-metrics">0 管道 / 0 宽表 / 0 失败</div>
             </div>
-
-            <div class="topo-wire" aria-hidden="true">
-              <svg viewBox="0 0 48 12" width="44" height="12">
-                <line x1="0" y1="6" x2="40" y2="6" stroke="currentColor" stroke-width="1.2" />
-                <polygon points="39,2.5 46,6 39,9.5" fill="currentColor" />
-              </svg>
-            </div>
-
-            <div class="topo-col" id="topo-doris"></div>
           </div>
+
+          <div class="topo-wire" aria-hidden="true">
+            <svg viewBox="0 0 48 12" width="44" height="12">
+              <line x1="0" y1="6" x2="40" y2="6" stroke="currentColor" stroke-width="1.2" />
+              <polygon points="39,2.5 46,6 39,9.5" fill="currentColor" />
+            </svg>
+          </div>
+
+          <div class="topo-col" id="topo-doris"></div>
         </div>
-      </section>
+      </div>
 
-      <!-- 02. Pipeline List -->
-      <section class="block">
-        <div class="block-head">
-          <div class="block-title">
-            <span class="swiss-num">02</span>
-            <h2 id="lbl-pipelines">同步管道</h2>
-            <span class="quiet-count" id="list-count">0</span>
-            <span class="filter-chip hidden" id="active-source-chip">
-              <span id="active-source-chip-text"></span>
-              <button type="button" id="btn-clear-source-filter" aria-label="Clear">×</button>
-            </span>
-          </div>
-          <div class="block-right">
-            <input type="search" id="table-search" class="search-line" placeholder="搜索…" />
-            <button class="btn sm primary" id="btn-add-table">+ 新增</button>
-          </div>
-        </div>
-
-        <div class="pipeline-list" id="pipeline-list"></div>
-        <div class="empty-box hidden" id="pipeline-empty"></div>
-      </section>
+      <!-- Quiet 3-metric Summary Bar directly aligned with the topology -->
+      <div class="health-summary-grid" id="health-summary-grid"></div>
     </section>
 
-    <!-- ==================== LEVEL 2: PIPELINE DETAIL ==================== -->
-    <section id="view-detail" class="view">
+    <!-- ==================== PAGE 02: PIPELINES LIST ==================== -->
+    <section id="view-pipelines" class="view">
+      <div class="block-head">
+        <div class="block-title">
+          <span class="swiss-num">02</span>
+          <h1 id="lbl-pipelines">同步管道</h1>
+          <span class="quiet-count" id="list-count">0</span>
+          <span class="filter-chip hidden" id="active-source-chip">
+            <span id="active-source-chip-text"></span>
+            <button type="button" id="btn-clear-source-filter" aria-label="Clear">×</button>
+          </span>
+        </div>
+        <div class="block-right">
+          <input type="search" id="table-search" class="search-line" placeholder="搜索…" />
+          <button class="btn sm primary" id="btn-add-table">+ 新增</button>
+        </div>
+      </div>
+
+      <div class="pipeline-list" id="pipeline-list"></div>
+      <div class="empty-box hidden" id="pipeline-empty"></div>
+    </section>
+
+    <!-- ==================== PAGE 02B: PIPELINE DETAIL ==================== -->
+    <section id="view-pipeline-detail" class="view">
       <div class="detail-top">
-        <button class="back-link" id="btn-back-home">← <span id="back-label">全部管道</span></button>
+        <button class="back-link" id="btn-back-pipelines">← <span id="back-pipelines-label">同步管道</span></button>
       </div>
 
       <div class="detail-header">
@@ -137,10 +153,64 @@
 
       <div id="detail-body"></div>
     </section>
+
+    <!-- ==================== PAGE 03: WIDE TABLES LIST ==================== -->
+    <section id="view-wide" class="view">
+      <div class="block-head">
+        <div class="block-title">
+          <span class="swiss-num">03</span>
+          <h1 id="lbl-wide-tables">宽表视图</h1>
+          <span class="quiet-count" id="wide-count">0</span>
+        </div>
+        <div class="block-right">
+          <span class="quiet-meta" id="lbl-wide-sub">所有关联与汇总计算均在 Apache Doris 4.x 内完成</span>
+          <button class="btn sm primary" id="btn-add-wide">+ 新增宽表</button>
+        </div>
+      </div>
+
+      <div class="pipeline-list" id="wide-list"></div>
+      <div class="empty-box hidden" id="wide-empty"></div>
+    </section>
+
+    <!-- ==================== PAGE 03B: WIDE TABLE DETAIL (PLAIN CHINESE) ==================== -->
+    <section id="view-wide-detail" class="view">
+      <div class="detail-top">
+        <button class="back-link" id="btn-back-wide">← <span id="back-wide-label">宽表视图</span></button>
+      </div>
+
+      <div class="detail-header">
+        <div>
+          <div class="detail-name-row">
+            <span class="sq-dot idle" id="wide-status-dot"></span>
+            <h1 id="wide-name">-</h1>
+            <span class="code-tag" id="wide-kind-badge">自动宽表</span>
+          </div>
+          <div class="detail-desc" id="wide-desc">-</div>
+        </div>
+
+        <div class="detail-actions">
+          <button class="btn primary" id="btn-wide-primary">立即重算</button>
+          <button class="btn" id="btn-wide-edit">编辑规则</button>
+          <button class="btn ghost" id="btn-wide-more">更多 ▾</button>
+        </div>
+      </div>
+
+      <!-- Plain Visual Lineage: Upstream Base Tables -> Doris Aggregation -> Wide Table -->
+      <div class="lineage-bar" id="wide-lineage"></div>
+
+      <div class="detail-tabs">
+        <button class="dtab active" data-wtab="preview" id="wtab-preview">结果预览</button>
+        <button class="dtab" data-wtab="runs" id="wtab-runs">执行记录</button>
+        <button class="dtab" data-wtab="sql" id="wtab-sql">聚合 SQL</button>
+      </div>
+
+      <div id="wide-body"></div>
+    </section>
   </main>
 
-  <!-- Detail More Menu -->
+  <!-- Dropdown Menus -->
   <div id="detail-menu" class="menu-pop hidden" role="menu"></div>
+  <div id="wide-menu" class="menu-pop hidden" role="menu"></div>
 
   <!-- Slide-Over Drawer -->
   <div id="drawer-backdrop" class="backdrop hidden"></div>

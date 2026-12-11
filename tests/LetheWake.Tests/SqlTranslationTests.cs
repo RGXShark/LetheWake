@@ -185,4 +185,41 @@ public sealed class SqlTranslationTests
         Assert.Equal(2, stmt.Parameters.Count);
         Assert.Equal(5000, stmt.Parameters[1].Value);
     }
+
+    [Fact]
+    public void DorisSqlWriter_GeneratesAsyncMaterializedViewDdl_AndSplitsStatementsSafely()
+    {
+        var wt = new WideTableConfig
+        {
+            Name = "dws_mes_order_wide",
+            Kind = WideTableKind.AsyncMv,
+            PartitionColumn = "CREATE_DAY",
+            DistributedByColumn = "ORDER_ID",
+            GracePeriodSeconds = 90,
+            QuerySql = "SELECT date_trunc(CREATE_TIME, 'day') AS CREATE_DAY, ORDER_ID, QTY FROM ods_mfg.ods_mes_work_order;"
+        };
+
+        var ddl = DorisSqlWriter.WriteCreateAsyncMaterializedViewDdl("ods_mfg", wt);
+        Assert.Contains("CREATE MATERIALIZED VIEW IF NOT EXISTS `ods_mfg`.`dws_mes_order_wide`", ddl);
+        Assert.Contains("BUILD IMMEDIATE", ddl);
+        Assert.Contains("REFRESH AUTO ON MANUAL", ddl);
+        Assert.Contains("PARTITION BY (`CREATE_DAY`)", ddl);
+        Assert.Contains("DISTRIBUTED BY HASH(`ORDER_ID`) BUCKETS AUTO", ddl);
+        Assert.Contains("\"grace_period\" = \"90\"", ddl);
+
+        var drop = DorisSqlWriter.WriteDropMaterializedView("ods_mfg", "dws_mes_order_wide");
+        Assert.Equal("DROP MATERIALIZED VIEW IF EXISTS `ods_mfg`.`dws_mes_order_wide`", drop);
+
+        var listStmt = DorisSqlWriter.WriteListMaterializedViews("ods_mfg");
+        Assert.Contains("mv_infos(\"database\" = @db)", listStmt.Sql);
+        Assert.Equal("ods_mfg", listStmt.Parameters[0].Value);
+
+        var statements = DorisSqlWriter.SplitSqlStatements("INSERT OVERWRITE TABLE t1 SELECT 'a;b'; INSERT INTO t2 SELECT 1;");
+        Assert.Equal(2, statements.Count);
+        Assert.Contains("'a;b'", statements[0]);
+
+        var prevStmt = DorisSqlWriter.WritePreviewWideTable("ods_mfg", "dws_mes_order_wide", 20);
+        Assert.Equal("SELECT * FROM `ods_mfg`.`dws_mes_order_wide` LIMIT @limit", prevStmt.Sql);
+        Assert.Equal(20, prevStmt.Parameters[0].Value);
+    }
 }

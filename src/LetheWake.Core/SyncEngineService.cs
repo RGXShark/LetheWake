@@ -2,6 +2,7 @@ using System.Text;
 using System.Threading.Channels;
 using LetheWake.Contracts;
 using LetheWake.Core.Localization;
+using LetheWake.Core.Translation;
 
 namespace LetheWake.Core;
 
@@ -177,9 +178,9 @@ public sealed class SyncEngineService : ISyncEngineService
                 }
             }
 
-            if (rowsLoaded > 0 && resolvedTable.DownstreamMaterializedViews.Count > 0)
+            if (rowsLoaded > 0)
             {
-                await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, resolvedTable.DownstreamMaterializedViews, ct);
+                await TriggerDownstreamWideTablesAsync(config, resolvedTable, ct);
             }
 
             var report = new SyncRunReport(
@@ -254,10 +255,7 @@ public sealed class SyncEngineService : ISyncEngineService
             var stats = await RebuildSinglePartitionAtomicallyAsync(
                 config, resolvedTable, sourceConfig, adapter, partitionDay, ct);
 
-            if (resolvedTable.DownstreamMaterializedViews.Count > 0)
-            {
-                await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, resolvedTable.DownstreamMaterializedViews, ct);
-            }
+            await TriggerDownstreamWideTablesAsync(config, resolvedTable, ct);
 
             var report = new SyncRunReport(
                 resolvedTable.Name,
@@ -348,9 +346,9 @@ public sealed class SyncEngineService : ISyncEngineService
                     healed.Add(diff.PartitionDay);
                 }
 
-                if (healed.Count > 0 && config.Inspection.RefreshMvAfterHeal && resolvedTable.DownstreamMaterializedViews.Count > 0)
+                if (healed.Count > 0 && config.Inspection.RefreshMvAfterHeal)
                 {
-                    await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, resolvedTable.DownstreamMaterializedViews, ct);
+                    await TriggerDownstreamWideTablesAsync(config, resolvedTable, ct);
                 }
             }
 
@@ -396,6 +394,176 @@ public sealed class SyncEngineService : ISyncEngineService
         CancellationToken ct)
     {
         return _dorisSink.RefreshMaterializedViewsAsync(config.Doris, materializedViews, ct);
+    }
+
+    public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListDorisMaterializedViewsAsync(
+        LetheWakeConfig config,
+        CancellationToken ct)
+    {
+        return _dorisSink.ListMaterializedViewsAsync(config.Doris, ct);
+    }
+
+    public Task<WideTablePreviewResult> PreviewWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        int limit,
+        CancellationToken ct)
+    {
+        return _dorisSink.PreviewWideTableAsync(config.Doris, wideTable.Name, Math.Clamp(limit, 1, 100), ct);
+    }
+
+    public async Task<WideTableRunReport> DeployWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        bool recreate,
+        CancellationToken ct)
+    {
+        var startedAt = DateTimeOffset.UtcNow;
+        await _stateStore.InitializeAsync(ct);
+
+        try
+        {
+            if (wideTable.Kind == WideTableKind.AsyncMv)
+            {
+                if (recreate)
+                {
+                    await _dorisSink.DropMaterializedViewIfExistsAsync(config.Doris, wideTable.Name, ct);
+                }
+
+                var ddl = DorisSqlWriter.WriteCreateAsyncMaterializedViewDdl(config.Doris.Database, wideTable);
+                await _dorisSink.ExecuteDorisSqlAsync(config.Doris, ddl, ct);
+            }
+            else
+            {
+                var statements = DorisSqlWriter.SplitSqlStatements(wideTable.QuerySql);
+                if (statements.Count == 0)
+                {
+                    throw new InvalidOperationException($"Wide table '{wideTable.Name}' has no SQL statements to deploy/run.");
+                }
+
+                foreach (var stmt in statements)
+                {
+                    await _dorisSink.ExecuteDorisSqlAsync(config.Doris, stmt, ct);
+                }
+            }
+
+            var report = new WideTableRunReport(
+                wideTable.Name,
+                recreate ? "Recreate" : "Deploy",
+                startedAt,
+                DateTimeOffset.UtcNow,
+                Succeeded: true,
+                Message: wideTable.Kind == WideTableKind.AsyncMv
+                    ? $"Deployed Doris Async MV '{config.Doris.Database}.{wideTable.Name}'."
+                    : $"Executed Doris SQL script '{wideTable.Name}'.");
+            await _stateStore.SaveWideTableReportAsync(report, ct);
+            return report;
+        }
+        catch (Exception ex)
+        {
+            _diagnosticLog?.Error($"Failed to deploy wide table '{wideTable.Name}'.", ex);
+            var report = new WideTableRunReport(
+                wideTable.Name,
+                recreate ? "Recreate" : "Deploy",
+                startedAt,
+                DateTimeOffset.UtcNow,
+                Succeeded: false,
+                ErrorMessage: ex.Message);
+            await _stateStore.SaveWideTableReportAsync(report, ct);
+            return report;
+        }
+    }
+
+    public async Task<WideTableRunReport> ExecuteWideTableAsync(
+        LetheWakeConfig config,
+        WideTableConfig wideTable,
+        CancellationToken ct)
+    {
+        var startedAt = DateTimeOffset.UtcNow;
+        await _stateStore.InitializeAsync(ct);
+
+        try
+        {
+            if (wideTable.Kind == WideTableKind.AsyncMv)
+            {
+                await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, [wideTable.Name], ct);
+            }
+            else
+            {
+                var statements = DorisSqlWriter.SplitSqlStatements(wideTable.QuerySql);
+                if (statements.Count == 0)
+                {
+                    throw new InvalidOperationException($"Wide table '{wideTable.Name}' has no SQL statements.");
+                }
+
+                foreach (var stmt in statements)
+                {
+                    await _dorisSink.ExecuteDorisSqlAsync(config.Doris, stmt, ct);
+                }
+            }
+
+            var report = new WideTableRunReport(
+                wideTable.Name,
+                wideTable.Kind == WideTableKind.AsyncMv ? "Refresh" : "ExecuteSql",
+                startedAt,
+                DateTimeOffset.UtcNow,
+                Succeeded: true,
+                Message: wideTable.Kind == WideTableKind.AsyncMv
+                    ? $"Refreshed Doris Async MV '{wideTable.Name}' (AUTO)."
+                    : $"Executed Doris wide-table SQL script '{wideTable.Name}'.");
+            await _stateStore.SaveWideTableReportAsync(report, ct);
+            return report;
+        }
+        catch (Exception ex)
+        {
+            _diagnosticLog?.Error($"Failed to execute wide table '{wideTable.Name}'.", ex);
+            var report = new WideTableRunReport(
+                wideTable.Name,
+                wideTable.Kind == WideTableKind.AsyncMv ? "Refresh" : "ExecuteSql",
+                startedAt,
+                DateTimeOffset.UtcNow,
+                Succeeded: false,
+                ErrorMessage: ex.Message);
+            await _stateStore.SaveWideTableReportAsync(report, ct);
+            return report;
+        }
+    }
+
+    private async Task TriggerDownstreamWideTablesAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        CancellationToken ct)
+    {
+        var triggeredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 1. Trigger declarative WideTables that subscribe to this upstream base table.
+        foreach (var wt in config.WideTables)
+        {
+            if (!wt.UpstreamTables.Any(u => u.Equals(table.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            var report = await ExecuteWideTableAsync(config, wt, ct);
+            if (!report.Succeeded)
+            {
+                throw new InvalidOperationException(
+                    $"wide_table_refresh_failed: '{wt.Name}' failed after syncing '{table.Name}': {report.ErrorMessage}");
+            }
+
+            triggeredNames.Add(wt.Name);
+        }
+
+        // 2. Refresh any legacy DownstreamMaterializedViews not already covered above.
+        var remainingMvs = table.DownstreamMaterializedViews
+            .Where(mv => !string.IsNullOrWhiteSpace(mv) && !triggeredNames.Contains(mv))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (remainingMvs.Count > 0)
+        {
+            await _dorisSink.RefreshMaterializedViewsAsync(config.Doris, remainingMvs, ct);
+        }
     }
 
     private static async Task<(TableSyncConfig Resolved, TableSchema? Schema)> ResolveAndVerifySchemaAsync(

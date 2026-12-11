@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -210,6 +211,109 @@ public sealed class DorisStreamLoadSink : IDorisSink, IDisposable
             var stmt = DorisSqlWriter.WriteRefreshMaterializedView(sink.Database, mv);
             await ExecuteDorisNonQueryAsync(sink, stmt, ct);
         }
+    }
+
+    public async Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(
+        DorisSinkConfig sink,
+        CancellationToken ct)
+    {
+        var stmt = DorisSqlWriter.WriteListMaterializedViews(sink.Database);
+        var results = new List<DorisMaterializedViewStatus>();
+
+        await using var conn = new MySqlConnection(BuildMySqlConnectionString(sink));
+        await conn.OpenAsync(ct);
+        await using var cmd = CreateCommand(conn, stmt, sink.HttpTimeoutSeconds);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+
+        while (await reader.ReadAsync(ct))
+        {
+            var name = ReadOptionalString(reader, "Name") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var syncText = ReadOptionalString(reader, "SyncWithBaseTable");
+            var syncOk = string.Equals(syncText, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(syncText, "1", StringComparison.OrdinalIgnoreCase);
+
+            results.Add(new DorisMaterializedViewStatus(
+                Name: name,
+                Database: sink.Database,
+                State: ReadOptionalString(reader, "State") ?? "UNKNOWN",
+                SyncWithBaseTable: syncOk,
+                RefreshType: ReadOptionalString(reader, "RefreshType") ?? "AUTO",
+                LastRefreshState: ReadOptionalString(reader, "LastRefreshState"),
+                LastRefreshTime: ReadOptionalString(reader, "LastRefreshTime"),
+                LastRefreshDuration: ReadOptionalString(reader, "LastRefreshDuration"),
+                ErrorMessage: ReadOptionalString(reader, "ErrorMsg")));
+        }
+
+        return results;
+    }
+
+    public async Task ExecuteDorisSqlAsync(
+        DorisSinkConfig sink,
+        string sql,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        await ExecuteDorisNonQueryAsync(sink, new SqlStatement(sql, []), ct);
+    }
+
+    public async Task DropMaterializedViewIfExistsAsync(
+        DorisSinkConfig sink,
+        string materializedViewName,
+        CancellationToken ct)
+    {
+        var sql = DorisSqlWriter.WriteDropMaterializedView(sink.Database, materializedViewName);
+        await ExecuteDorisNonQueryAsync(sink, new SqlStatement(sql, []), ct);
+    }
+
+    public async Task<WideTablePreviewResult> PreviewWideTableAsync(
+        DorisSinkConfig sink,
+        string wideTableName,
+        int limit,
+        CancellationToken ct)
+    {
+        var stmt = DorisSqlWriter.WritePreviewWideTable(sink.Database, wideTableName, limit);
+        await using var conn = new MySqlConnection(BuildMySqlConnectionString(sink));
+        await conn.OpenAsync(ct);
+        await using var cmd = CreateCommand(conn, stmt, sink.HttpTimeoutSeconds);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+
+        var columns = new string[reader.FieldCount];
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            columns[i] = reader.GetName(i);
+        }
+
+        var rows = new List<object?[]>();
+        while (await reader.ReadAsync(ct))
+        {
+            var vals = new object?[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++)
+            {
+                vals[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+            }
+
+            rows.Add(vals);
+        }
+
+        return new WideTablePreviewResult(wideTableName, columns, rows);
+    }
+
+    private static string? ReadOptionalString(MySqlDataReader reader, string columnName)
+    {
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            if (reader.GetName(i).Equals(columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return reader.IsDBNull(i) ? null : Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture);
+            }
+        }
+
+        return null;
     }
 
     public void Dispose()
