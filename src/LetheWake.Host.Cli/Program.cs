@@ -1,10 +1,12 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using LetheWake.Contracts;
 using LetheWake.Core;
 using LetheWake.Core.Diagnostics;
 using LetheWake.Core.Localization;
 using LetheWake.Core.Notifications;
+using LetheWake.Core.Planning;
+using LetheWake.Contracts.Plugins.V1;
+using LetheWake.Core.Plugins;
+using LetheWake.Core.Recovery;
 using LetheWake.Core.Translation;
 #if LETHEWAKE_SINK_DORIS
 using LetheWake.Sink.Doris;
@@ -21,16 +23,8 @@ using LetheWake.Storage.Sqlite;
 
 namespace LetheWake.Host.Cli;
 
-internal static class Program
+internal static partial class Program
 {
-    private static readonly JsonSerializerOptions s_jsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
-
     public static async Task<int> Main(string[] args)
     {
         var cliLang = GetOption(args, "--lang");
@@ -46,15 +40,29 @@ internal static class Program
         var configPath = GetOption(args, "--config") ?? "configs/lethewake.sample.json";
         var tableFilter = GetOption(args, "--table");
 
-        if (!File.Exists(configPath))
+        if (command != "plugins" && !File.Exists(configPath))
         {
             Console.Error.WriteLine(Messages.Format(lang, "cli.config_not_found", Path.GetFullPath(configPath)));
             return 2;
         }
 
-        var configJson = await File.ReadAllTextAsync(configPath);
-        var config = JsonSerializer.Deserialize<LetheWakeConfig>(configJson, s_jsonOptions)
-            ?? throw new InvalidOperationException(Messages.Get(lang, "cli.config_invalid"));
+        HostConfiguration initial;
+        try
+        {
+            initial = command == "plugins" ? new HostConfiguration(new LetheWakeConfig())
+                : await HostConfiguration.ReadAsync(configPath, CancellationToken.None);
+            if (command is "daemon" or "sync-full" or "sync-inc" or "inspect")
+            {
+                initial.Validate();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(Messages.Format(lang, "host.invalid", Messages.ExplainFailure(lang, ex.Message)));
+            return 2;
+        }
+
+        var config = initial.Config;
 
         // Re-resolve with config.Language (CLI --lang still takes top priority).
         lang = Messages.Resolve(cliLang, config.Language);
@@ -69,10 +77,13 @@ internal static class Program
 #if LETHEWAKE_SINK_DORIS
         using var dorisSink = new DorisStreamLoadSink();
 #else
-        throw new InvalidOperationException("No sink adapter is compiled into this LetheWake target build.");
+        IDorisSink? dorisSink = null;
 #endif
 
         var adapters = BuildEnabledSourceAdapters();
+        using var plugins = LetheWake.PluginHost.PluginCatalog.Load(GetOption(args, "--plugins"));
+        using var registry = ConnectorRegistry.Create(adapters, dorisSink, plugins);
+        if (command == "plugins") return PluginCommand(args, lang, registry);
 
 #if LETHEWAKE_STORAGE_SQLITE
         var stateStore = new SqliteStateStore(config.StateDbPath);
@@ -82,8 +93,9 @@ internal static class Program
 
         using var alertNotifier = new WebhookAlertNotifier();
         var fileLogger = new RollingFileLogger(config.Logging);
-        var engine = new SyncEngineService(adapters, dorisSink, stateStore, alertNotifier, fileLogger);
-        var heartbeatStore = new HeartbeatFileStore(HeartbeatFileStore.ResolveHeartbeatPath(config));
+        var progress = command == "daemon" ? new DaemonProgress(initial) : null;
+        var engine = new SyncEngineService(registry, stateStore, alertNotifier, fileLogger, progress: progress);
+        var heartbeatStore = new HeartbeatFileStore(HeartbeatFileStore.ResolveHeartbeatPath(config), fileLogger);
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
@@ -91,7 +103,7 @@ internal static class Program
         };
 
         var targets = SelectTables(config, tableFilter);
-        if (command != "check" && targets.Count == 0)
+        if (command is not ("check" or "daemon" or "config") && targets.Count == 0 && !(command == "pending" && tableFilter is null))
         {
             Console.Error.WriteLine(Messages.Format(lang, "cli.no_tables", tableFilter ?? "*"));
             return 2;
@@ -101,13 +113,21 @@ internal static class Program
         {
             return command switch
             {
-                "check" => await RunCheckAsync(lang, config, adapters, dorisSink, cts.Token),
-                "describe" => await RunDescribeAsync(lang, engine, config, targets, HasFlag(args, "--ddl"), cts.Token),
+                "config" => await MigrateAsync(args, lang, initial, registry, stateStore, cts.Token),
+                "check" when config.DocumentV2 is not null => await CheckConnectionsAsync(lang, config, registry, cts.Token),
+                "check" => await RunCheckAsync(lang, config, adapters, dorisSink!, cts.Token),
+                "pending" when HasFlag(args, "--all-mappings") =>
+                    await AllPendingAsync(args, lang, config, stateStore, cts.Token),
+                "pending" => await ListPendingAsync(lang, config, targets, tableFilter, stateStore, cts.Token),
+                "confirm-script" => await ConfirmScriptAsync(lang, config, targets, stateStore, args, fileLogger, cts.Token),
+                "describe" => await RunDescribeAsync(lang, engine, config, registry, targets, HasFlag(args, "--ddl"), cts.Token),
                 "preview" => await RunPreviewAsync(lang, engine, config, targets, GetIntOption(args, "--limit", 20), cts.Token),
                 "sync-full" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Full, cts.Token),
                 "sync-inc" => await RunSyncAsync(lang, engine, fileLogger, config, targets, SyncMode.Incremental, cts.Token),
                 "inspect" => await RunInspectAsync(lang, engine, fileLogger, config, targets, HasFlag(args, "--heal") ? true : HasFlag(args, "--no-heal") ? false : null, cts.Token),
-                "daemon" => await RunDaemonAsync(lang, engine, fileLogger, heartbeatStore, config, targets, GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
+                "daemon" => await RunDaemonAsync(cliLang, engine, fileLogger, heartbeatStore, stateStore, progress!,
+                    new DaemonConfiguration(initial) { Registry = registry }, configPath, tableFilter,
+                    GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
                 _ => UnknownCommand(lang, command)
             };
         }
@@ -134,6 +154,64 @@ internal static class Program
         list.Add(new MySqlSourceAdapter());
 #endif
         return list;
+    }
+
+    private static async Task<int> ListPendingAsync(AppLanguage lang, LetheWakeConfig config,
+        IReadOnlyList<TableSyncConfig> tables, string? tableFilter, IStateStore store, CancellationToken ct)
+    {
+        await store.InitializeAsync(ct);
+        var journal = (IRecoveryStore)store;
+        foreach (var entry in await journal.ListCheckpointsAsync(config.ProjectName, ct))
+        {
+            if (entry.PipelineId is null && (tableFilter is null || entry.Name.Equals(tableFilter, StringComparison.OrdinalIgnoreCase)))
+                Console.WriteLine(Messages.Format(lang, "host.legacyUnmapped", entry.Name));
+        }
+        foreach (var table in tables)
+        {
+            var plan = TablePlan.Create(config, table);
+            var pending = await journal.GetPendingAsync(plan.Identity, ct);
+            var batches = await journal.GetOpenBatchesAsync(plan.Identity, ct);
+            Console.WriteLine(Messages.Format(lang, "host.pending", table.Name, plan.PipelineId, plan.MappingHash, pending.Count + batches.Count));
+            foreach (var batch in batches)
+            {
+                Console.WriteLine(Messages.Format(lang, "host.batch", batch.Label, batch.Stage, batch.ExpectedRows,
+                    batch.Receipt?.LoadedRows?.ToString() ?? "?", batch.Receipt?.State.ToString() ?? "?"));
+            }
+            foreach (var operation in pending)
+            {
+                Console.WriteLine(Messages.Format(lang, "host.pendingItem", operation.Id, operation.Kind, operation.State, operation.Name));
+            }
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> ConfirmScriptAsync(AppLanguage lang, LetheWakeConfig config,
+        IReadOnlyList<TableSyncConfig> tables, IStateStore store, string[] args, IDiagnosticLog log, CancellationToken ct)
+    {
+        var operation = GetOption(args, "--operation");
+        var mapping = GetOption(args, "--mapping");
+        if (tables.Count != 1 || string.IsNullOrWhiteSpace(GetOption(args, "--table")) ||
+            string.IsNullOrWhiteSpace(operation) || string.IsNullOrWhiteSpace(mapping) || !HasFlag(args, "--confirm-applied"))
+        {
+            Console.Error.WriteLine(Messages.Get(lang, "host.reviewUsage"));
+            return 2;
+        }
+
+        try
+        {
+            await ManualScriptReview.ConfirmAppliedAsync(store, config, tables[0], operation, mapping, true, ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            Console.Error.WriteLine(Messages.Format(lang, "host.reviewRejected", ex.Message));
+            return 2;
+        }
+
+        var msg = Messages.Format(lang, "host.reviewed", tables[0].Name, operation);
+        Console.WriteLine(msg);
+        log.Info(msg);
+        return 0;
     }
 
     private static async Task<int> RunCheckAsync(
@@ -185,6 +263,7 @@ internal static class Program
         AppLanguage lang,
         ISyncEngineService engine,
         LetheWakeConfig config,
+        IConnectorRegistry registry,
         IReadOnlyList<TableSyncConfig> tables,
         bool printDdl,
         CancellationToken ct)
@@ -194,6 +273,7 @@ internal static class Program
         {
             try
             {
+                if (printDdl) PlanCompiler.Require(config, table, registry, "ddl");
                 var schema = await engine.DescribeTableAsync(config, table, ct);
                 Console.WriteLine(Messages.Format(
                     lang,
@@ -214,7 +294,7 @@ internal static class Program
                 if (printDdl)
                 {
                     Console.WriteLine();
-                    Console.WriteLine(DorisSqlWriter.WriteCreateTableDdl(config.Doris.Database, table, schema));
+                    Console.WriteLine(PlanCompiler.Ddl(config, table, schema, registry));
                     Console.WriteLine();
                 }
             }
@@ -273,17 +353,32 @@ internal static class Program
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         SyncMode mode,
-        CancellationToken ct)
+        CancellationToken ct,
+        DaemonProgress? progress = null,
+        IStateStore? stateStore = null)
     {
         var exitCode = 0;
         var modeLabel = Messages.Get(lang, $"sync.mode.{mode}");
         foreach (var table in tables)
         {
-            var startMsg = Messages.Format(lang, "sync.starting", modeLabel, table.Name, table.TargetTable);
+            var startMsg = table.TargetName is null
+                ? Messages.Format(lang, "sync.starting", modeLabel, table.Name, table.TargetTable)
+                : Messages.Format(lang, "plugins.starting", modeLabel, table.Name, table.TargetName, table.TargetTable);
             Console.WriteLine(startMsg);
             logger.Info(startMsg);
 
+            progress?.Begin(table.Name, "sync");
             var report = await engine.RunTableSyncAsync(config, table, mode, ct);
+            if (progress is not null)
+            {
+                SyncWatermark? position = null;
+                if (stateStore is IRecoveryStore recovery)
+                {
+                    position = await recovery.GetCheckpointAsync(TablePlan.Create(config, table).Identity, ct);
+                }
+
+                progress.Finish(table.Name, report.Succeeded ? null : "sync_failed", position);
+            }
             var elapsed = (report.FinishedAtUtc - report.StartedAtUtc).TotalSeconds.ToString("F2");
 
             if (report.Succeeded)
@@ -299,11 +394,13 @@ internal static class Program
                     elapsed);
                 Console.WriteLine(okMsg);
                 logger.Info(okMsg);
+                if (table.Transforms.Count != 0)
+                    Console.WriteLine(Messages.Format(lang, "plugins.counts", report.RowsSkippedByTransform, report.RowsEmitted, report.RowsVerified));
             }
             else
             {
                 exitCode = 1;
-                var errMsg = Messages.Format(lang, "sync.fail", table.Name, report.ErrorMessage);
+                var errMsg = Messages.Format(lang, "sync.fail", table.Name, Messages.ExplainFailure(lang, report.ErrorMessage));
                 Console.Error.WriteLine(errMsg);
                 logger.Error(errMsg);
             }
@@ -319,7 +416,8 @@ internal static class Program
         LetheWakeConfig config,
         IReadOnlyList<TableSyncConfig> tables,
         bool? autoHealOverride,
-        CancellationToken ct)
+        CancellationToken ct,
+        DaemonProgress? progress = null)
     {
         var exitCode = 0;
         foreach (var table in tables)
@@ -328,155 +426,143 @@ internal static class Program
             Console.WriteLine(startMsg);
             logger.Info(startMsg);
 
+            progress?.Begin(table.Name, "inspect");
             var report = await engine.RunInspectionAsync(config, table, autoHealOverride, ct);
-
-            if (!report.Succeeded)
+            var success = report.Succeeded && report.ColdReport?.Succeeded != false;
+            progress?.Finish(table.Name, success ? null : "inspection_failed", skipped: report.Skipped);
+            if (!success)
             {
                 exitCode = 1;
-                var errMsg = Messages.Format(lang, "inspect.fail", table.Name, report.ErrorMessage);
-                Console.Error.WriteLine(errMsg);
-                logger.Error(errMsg);
-                continue;
             }
 
-            var okMsg = Messages.Format(
-                lang,
-                "inspect.ok",
-                table.Name,
-                report.FromDay.ToString("yyyy-MM-dd"),
-                report.ToDay.ToString("yyyy-MM-dd"),
-                report.Mismatches.Count,
-                report.HealedPartitions.Count);
-            Console.WriteLine(okMsg);
-            logger.Info(okMsg);
-
-            foreach (var diff in report.Mismatches)
+            if (report.ColdReport is { } cold)
             {
-                var reasonLabel = Messages.Get(lang, $"diff.{diff.Reason}");
-                var line = Messages.Format(
-                    lang,
-                    "inspect.diff_line",
-                    diff.PartitionDay.ToString("yyyy-MM-dd"),
-                    reasonLabel,
-                    diff.SourceRowCount,
-                    diff.TargetRowCount,
-                    diff.SourceChecksum?.ToString() ?? "-",
-                    diff.TargetChecksum?.ToString() ?? "-");
-                Console.WriteLine(line);
-                logger.Info(line);
+                PrintInspection(lang, logger, cold);
             }
+
+            PrintInspection(lang, logger, report);
         }
 
         return exitCode;
     }
 
+    private static void PrintInspection(AppLanguage lang, IDiagnosticLog logger, InspectionReport report)
+    {
+        var name = report.IsCold ? $"{report.TableName} · {Messages.Get(lang, "web.ui.cold")}" : report.TableName;
+        if (!report.Succeeded)
+        {
+            var error = Messages.Format(lang, "inspect.fail", name, Messages.ExplainFailure(lang, report.ErrorMessage));
+            Console.Error.WriteLine(error);
+            logger.Error(error);
+        }
+        else if (report.Skipped)
+        {
+            Write(Messages.Format(lang, "host.skipped", name));
+            return;
+        }
+        else
+        {
+            Write(Messages.Format(lang, "inspect.ok", name, report.FromDay.ToString("yyyy-MM-dd"),
+                report.ToDay.ToString("yyyy-MM-dd"), report.Mismatches.Count, report.HealedPartitions.Count));
+        }
+
+        if (report.HealedPartitions.Count > 0)
+        {
+            var verified = report.VerifiedPartitions?.Count ?? 0;
+            Write(Messages.Format(lang, "host.verified", verified, report.HealedPartitions.Count - verified));
+        }
+
+        foreach (var diff in report.Mismatches)
+        {
+            var reason = Messages.Get(lang, $"diff.{diff.Reason}");
+            if (report.HealedPartitions.Contains(diff.PartitionDay))
+            {
+                reason = $"{Messages.Get(lang, "web.ui.preHeal")} · {reason}";
+            }
+
+            Write(Messages.Format(lang, "inspect.diff_line", diff.PartitionDay.ToString("yyyy-MM-dd"),
+                reason, diff.SourceRowCount, diff.TargetRowCount, diff.SourceChecksum?.ToString() ?? "-",
+                diff.TargetChecksum?.ToString() ?? "-"));
+        }
+
+        void Write(string line)
+        {
+            Console.WriteLine(line);
+            logger.Info(line);
+        }
+    }
+
     private static async Task<int> RunDaemonAsync(
-        AppLanguage lang,
+        string? cliLang,
         ISyncEngineService engine,
         RollingFileLogger logger,
         IHeartbeatStore heartbeatStore,
-        LetheWakeConfig config,
-        IReadOnlyList<TableSyncConfig> tables,
+        IStateStore stateStore,
+        DaemonProgress progress,
+        DaemonConfiguration configuration,
+        string configPath,
+        string? tableFilter,
         int incIntervalSeconds,
         int inspectIntervalMinutes,
         CancellationToken ct)
     {
         var effectiveInterval = Math.Max(5, incIntervalSeconds);
-        var startedAt = DateTimeOffset.UtcNow;
-        long cycleCount = 0;
-        var consecutiveFailures = 0;
-        string? lastError = null;
-
-        var startMsg = Messages.Format(lang, "daemon.started", tables.Count, effectiveInterval, inspectIntervalMinutes);
+        var lang = Messages.Resolve(cliLang, configuration.Active.Config.Language);
+        var count = SelectTables(configuration.Active.Config, tableFilter).Count;
+        var startMsg = Messages.Format(lang, "daemon.started", count, effectiveInterval, inspectIntervalMinutes);
         Console.WriteLine(startMsg);
         logger.Info(startMsg);
 
-        await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Running", cycleCount, consecutiveFailures, lastError, effectiveInterval, ct);
-
         var nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
-
+        using var pumpStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pump = progress.PumpAsync(heartbeatStore, logger, pumpStop.Token);
+        string? fault = null;
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                var syncRc = await RunSyncAsync(lang, engine, logger, config, tables, SyncMode.Incremental, ct);
-                var inspectRc = 0;
+                // Use exactly one config snapshot for both phases, even when Web saves mid-cycle.
+                await configuration.ReloadAsync(configPath, logger, ct);
+                progress.UpdateConfiguration(configuration);
+                var config = configuration.Active.Config;
+                lang = Messages.Resolve(cliLang, config.Language);
+                var tables = SelectTables(config, tableFilter);
 
+                var syncRc = await RunSyncAsync(lang, engine, logger, config, tables.Where(t => t.StrategyId != "full").ToArray(),
+                    SyncMode.Incremental, ct, progress, stateStore);
+                var inspectRc = 0;
                 if (DateTimeOffset.UtcNow >= nextInspectAt)
                 {
-                    inspectRc = await RunInspectAsync(lang, engine, logger, config, tables, autoHealOverride: null, ct);
+                    inspectRc = await RunInspectAsync(lang, engine, logger, config, tables, null, ct, progress);
                     nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
                 }
 
-                cycleCount++;
-                if (syncRc == 0 && inspectRc == 0)
-                {
-                    consecutiveFailures = 0;
-                    lastError = null;
-                }
-                else
-                {
-                    consecutiveFailures++;
-                    lastError = $"cycle_failed(syncRc={syncRc}, inspectRc={inspectRc})";
-                }
-
-                await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Running", cycleCount, consecutiveFailures, lastError, effectiveInterval, ct);
-
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(effectiveInterval), ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                var failure = syncRc == 0 && inspectRc == 0 ? null : $"cycle_failed(syncRc={syncRc}, inspectRc={inspectRc})";
+                progress.CompleteCycle(failure);
+                await Task.Delay(TimeSpan.FromSeconds(effectiveInterval), ct);
             }
-
-            await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Stopped", cycleCount, consecutiveFailures, lastError, effectiveInterval, CancellationToken.None);
-
-            var stopMsg = Messages.Get(lang, "daemon.stopped");
-            Console.WriteLine(stopMsg);
-            logger.Info(stopMsg);
-            return 0;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            await TryWriteHeartbeatAsync(heartbeatStore, logger, config.ProjectName, startedAt, "Crashed", cycleCount, consecutiveFailures + 1, ex.Message, effectiveInterval, CancellationToken.None);
-            throw;
-        }
-    }
-
-    private static async Task TryWriteHeartbeatAsync(
-        IHeartbeatStore heartbeatStore,
-        RollingFileLogger logger,
-        string projectName,
-        DateTimeOffset startedAt,
-        string state,
-        long cycleCount,
-        int consecutiveFailures,
-        string? lastError,
-        int intervalSeconds,
-        CancellationToken ct)
-    {
-        try
-        {
-            var beat = new DaemonHeartbeat(
-                ProjectName: projectName,
-                ProcessId: Environment.ProcessId,
-                MachineName: Environment.MachineName,
-                StartedAtUtc: startedAt,
-                LastBeatUtc: DateTimeOffset.UtcNow,
-                State: state,
-                CycleCount: cycleCount,
-                ConsecutiveFailures: consecutiveFailures,
-                LastError: lastError,
-                IntervalSeconds: intervalSeconds);
-            await heartbeatStore.WriteAsync(beat, ct);
+            // Normal shutdown. The final snapshot is published after the timer has drained.
         }
         catch (Exception ex)
         {
-            logger.Error("Failed to write daemon heartbeat snapshot.", ex);
+            fault = ex.GetType().Name;
+            throw;
         }
+        finally
+        {
+            await pumpStop.CancelAsync();
+            await pump;
+            await progress.PublishAsync(heartbeatStore, logger, CancellationToken.None,
+                fault is null ? "Stopped" : "Crashed", fault);
+        }
+
+        var stopMsg = Messages.Get(lang, "daemon.stopped");
+        Console.WriteLine(stopMsg);
+        logger.Info(stopMsg);
+        return 0;
     }
 
     private static List<TableSyncConfig> SelectTables(LetheWakeConfig config, string? tableFilter)
@@ -537,5 +623,7 @@ internal static class Program
         Console.WriteLine(Messages.Format(lang, "cli.compiled_targets", sourcesText));
         Console.WriteLine();
         Console.WriteLine(Messages.Get(lang, "cli.usage"));
+        Console.WriteLine(Messages.Get(lang, "host.reviewUsage"));
+        Console.WriteLine(Messages.Get(lang, "plugins.help"));
     }
 }

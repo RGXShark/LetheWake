@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PackageId>LetheWake.Sdk</PackageId>
+    <Version>1.0.0</Version>
+    <Description>Build and offline packaging tools for LetheWake V1 plugins.</Description>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Contracts is the single compile-time dependency exposed to plugin authors. -->
+    <ProjectReference Include="../../src/LetheWake.Contracts/LetheWake.Contracts.csproj" />
+    <Compile Include="../../src/LetheWake.PluginHost/PluginPackage.cs" Link="PluginPackage.cs" />
+    <None Include="../../docs/plugins/SDK.md" Pack="true" PackagePath="README.md" />
+    <None Update="build/LetheWake.Sdk.targets" Pack="true" PackagePath="build/LetheWake.Sdk.targets" />
+    <None Update="_._" Pack="true" PackagePath="lib/net11.0/_._" />
+    <None Include="$(OutputPath)LetheWake.Sdk.dll;$(OutputPath)LetheWake.Sdk.runtimeconfig.json"
+          Pack="true" PackagePath="tools/net11.0/" />
+  </ItemGroup>
+</Project>

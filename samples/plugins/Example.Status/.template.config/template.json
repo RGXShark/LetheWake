@@ -1,0 +1,17 @@
+{
+  "author": "Semevia",
+  "classifications": [
+    "LetheWake",
+    "Plugin"
+  ],
+  "identity": "LetheWake.Template.Example.Status",
+  "name": "LetheWake transform plugin",
+  "shortName": "lethewake-transform",
+  "sourceName": "Example.Status",
+  "defaultName": "Example.Status",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  }
+}

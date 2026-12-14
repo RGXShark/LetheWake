@@ -2,18 +2,22 @@
   "ProjectName": "mes-doris-sync",
   "Language": "zh-CN",
   "StateDbPath": "lethewake.state.db",
+  "Limits": {
+    "MaxConcurrentTables": 4,
+    "MaxReadersPerSource": 16,
+    "MaxWriters": 8,
+    "BufferBudgetMiB": 2048
+  },
   "Sources": {
     "mes_oracle": {
       "Kind": "Oracle",
-      "ConnectionString": "User Id=mes_ro;Password=CHANGE_ME;Data Source=10.0.0.10:1521/ORCL;",
-      "ConnectionStringEnv": null,
+      "ConnectionStringEnv": "MES_ORACLE_CONN",
       "FetchSizeBytes": 4194304,
       "CommandTimeoutSeconds": 300
     },
     "wms_mysql": {
       "Kind": "MySql",
-      "ConnectionString": "Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=CHANGE_ME;",
-      "ConnectionStringEnv": null,
+      "ConnectionStringEnv": "WMS_MYSQL_CONN",
       "CommandTimeoutSeconds": 300
     }
   },
@@ -26,15 +30,17 @@
     "Database": "ods_mfg",
     "Username": "root",
     "UsernameEnv": null,
-    "Password": "CHANGE_ME",
-    "PasswordEnv": null,
+    "PasswordEnv": "DORIS_PASSWORD",
+    "ReadStreamLoadHistory": false,
     "Compression": "Zstd",
     "MaxRetries": 3,
     "HttpTimeoutSeconds": 300
   },
   "Inspection": {
     "HotWindowDays": 7,
-    "AutoHealOnMismatch": true,
+    "ColdStartDay": null,
+    "ColdDaysPerRun": 1,
+    "AutoHealOnMismatch": false,
     "RefreshMvAfterHeal": true
   },
   "Alerts": {
@@ -53,6 +59,8 @@
     "HeartbeatFilePath": null,
     "WatchdogStateFilePath": null,
     "StaleThresholdSeconds": 300,
+    "HeartbeatIntervalSeconds": 10,
+    "ProgressTimeoutSeconds": 600,
     "RepeatAlertIntervalSeconds": 600,
     "CheckProcessAlive": true,
     "NotifyOnRecovery": true,
@@ -62,6 +70,8 @@
   "Tables": [
     {
       "Name": "mes_work_order",
+      "PipelineId": "mes_work_order",
+      "Initialization": "RequireFull",
       "SourceName": "mes_oracle",
       "SourceSchema": "MES",
       "SourceTable": "WORK_ORDER",
@@ -81,6 +91,7 @@
       "IncrementalStrategy": "UpdateTime",
       "OracleMlogTable": "MLOG$_WORK_ORDER",
       "PurgeOracleMlogAfterSync": false,
+      "DedicatedOracleMlog": false,
       "MlogMaxBatchRows": 200000,
       "ChecksumNumericColumn": "QTY",
       "ChecksumColumns": ["ORDER_ID", "STATUS"],
@@ -95,6 +106,8 @@
     },
     {
       "Name": "wms_inventory_log",
+      "PipelineId": "wms_inventory_log",
+      "Initialization": "RequireFull",
       "SourceName": "wms_mysql",
       "SourceTable": "inventory_log",
       "TargetTable": "ods_wms_inventory_log",

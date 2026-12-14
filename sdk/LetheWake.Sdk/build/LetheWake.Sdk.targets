@@ -1,0 +1,26 @@
+<Project>
+  <PropertyGroup>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <GenerateDependencyFile>true</GenerateDependencyFile>
+    <LetheWakePackageTool>$(MSBuildThisFileDirectory)../tools/net11.0/LetheWake.Sdk.dll</LetheWakePackageTool>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Remove="plugin.json" />
+    <None Include="plugin.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- Every runtime session receives the host's Contracts assembly. Never publish a second copy. -->
+  <Target Name="LetheWakeShareContracts" AfterTargets="ResolveReferences">
+    <ItemGroup>
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths->WithMetadataValue('Filename', 'LetheWake.Contracts'))" />
+    </ItemGroup>
+  </Target>
+  <Target Name="LetheWakePluginFiles" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish->WithMetadataValue('Filename', 'LetheWake.Contracts'))" />
+    </ItemGroup>
+  </Target>
+  <Target Name="LetheWakeValidatePlugin" AfterTargets="Publish">
+    <Error Condition="!Exists('$(MSBuildProjectDirectory)/plugin.json')" Text="plugin_manifest_missing" />
+    <Exec Command="dotnet &quot;$(LetheWakePackageTool)&quot; validate &quot;$(PublishDir).&quot;" />
+  </Target>
+</Project>

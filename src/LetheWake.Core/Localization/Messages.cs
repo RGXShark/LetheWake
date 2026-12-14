@@ -13,9 +13,9 @@ public enum AppLanguage
 /// AOT-friendly, zero-dependency localization catalog for LetheWake (zh-CN / en-US).
 /// Machine-readable error codes remain language-neutral; all human-facing output is resolved here.
 /// </summary>
-public static class Messages
+public static partial class Messages
 {
-    private static readonly FrozenDictionary<string, string> s_zhCn = new Dictionary<string, string>(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, string> s_zhCn = BuildCatalog(true, new Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["cli.banner"] = "LetheWake - 零 JVM 数据高速摆渡与巡检自愈引擎",
         ["cli.compiled_targets"] = "已编译目标: 源端=[{0}], 目标=[Doris], 状态库=[Sqlite]",
@@ -169,9 +169,9 @@ public static class Messages
 
         ["daemon.started"] = "[LetheWake] 守护进程已启动: 表数量={0}, 增量周期={1}秒, 巡检周期={2}分钟。按 Ctrl+C 停止。",
         ["daemon.stopped"] = "[LetheWake] 守护进程已优雅退出。"
-    }.ToFrozenDictionary(StringComparer.Ordinal);
+    });
 
-    private static readonly FrozenDictionary<string, string> s_enUs = new Dictionary<string, string>(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, string> s_enUs = BuildCatalog(false, new Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["cli.banner"] = "LetheWake - Zero-JVM Sync & Inspection Engine",
         ["cli.compiled_targets"] = "Compiled targets: Sources=[{0}], Sink=[Doris], Storage=[Sqlite]",
@@ -325,7 +325,23 @@ public static class Messages
 
         ["daemon.started"] = "[LetheWake] Daemon started. tables={0}, incrementalEvery={1}s, inspectEvery={2}m. Press Ctrl+C to stop.",
         ["daemon.stopped"] = "[LetheWake] Daemon stopped gracefully."
-    }.ToFrozenDictionary(StringComparer.Ordinal);
+    });
+
+    private static FrozenDictionary<string, string> BuildCatalog(bool zh, Dictionary<string, string> catalog)
+    {
+        AddConsoleMessages(catalog, zh);
+        AddHostMessages(catalog, zh);
+        AddPluginWebMessages(catalog, zh);
+        AddConnectionsUxMessages(catalog, zh);
+        AddEditorUxMessages(catalog, zh);
+        AddFlowMessages(catalog, zh);
+        AddPluginCommands(catalog, zh);
+        AddCatalogMessages(catalog, zh);
+        AddEditorMessages(catalog, zh);
+        AddOperationsMessages(catalog, zh);
+        AddDetailMessages(catalog, zh);
+        return catalog.ToFrozenDictionary(StringComparer.Ordinal);
+    }
 
     public static IReadOnlyDictionary<string, string> GetCatalog(AppLanguage language) =>
         language == AppLanguage.ZhCn ? s_zhCn : s_enUs;

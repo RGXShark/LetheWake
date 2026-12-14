@@ -7,6 +7,123 @@ namespace LetheWake.Tests;
 public sealed class WatchdogTests
 {
     [Fact]
+    public void InspectionDoesNotHideFailedSyncOrFalselyAdvanceItsSuccessTime()
+    {
+        var clock = new ManualClock();
+        var progress = new DaemonProgress(new HostConfiguration(new LetheWakeConfig()), clock);
+        progress.Begin("orders", "sync");
+        progress.Finish("orders", "sync_failed");
+        clock.Advance(30);
+        progress.Begin("orders", "inspect");
+        progress.Finish("orders", null);
+        var item = Assert.Single(progress.Snapshot().ProgressByTable!);
+        Assert.Equal("sync_failed", item.LastError);
+        Assert.Null(item.LastSuccessUtc);
+        Assert.Equal(clock.GetUtcNow(), item.LastInspectionUtc);
+        Assert.Null(item.LastInspectionError);
+
+        progress.Begin("dimension", "inspect");
+        progress.Finish("dimension", null, skipped: true);
+        var skipped = Assert.Single(progress.Snapshot().ProgressByTable!, t => t.TableName == "dimension");
+        Assert.Equal("skipped", skipped.Stage);
+        Assert.Null(skipped.LastInspectionUtc);
+    }
+
+    [Fact]
+    public async Task IndependentPulse_ContinuesWhileATableIsRunning()
+    {
+        var config = new LetheWakeConfig { Watchdog = new WatchdogConfig { HeartbeatIntervalSeconds = 1 } };
+        var monitor = new DaemonProgress(new HostConfiguration(config));
+        var logger = new RollingFileLogger(new LoggingConfig());
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var store = new PulseStore();
+        monitor.Begin("orders", "read");
+        var pump = monitor.PumpAsync(store, logger, stop.Token);
+        var first = await store.Beats.Reader.ReadAsync(stop.Token);
+        monitor.Report("orders", "read", 37);
+        var next = await store.Beats.Reader.ReadAsync(stop.Token);
+        Assert.True(next.LastBeatUtc > first.LastBeatUtc);
+        Assert.Equal(37, next.ProgressRows);
+        Assert.Equal(0, next.CycleCount);
+        Assert.Equal("orders", next.ActiveTable);
+        await stop.CancelAsync();
+        await pump;
+        await monitor.PublishAsync(store, logger, CancellationToken.None, "Stopped");
+        Assert.Equal("Stopped", (await store.Beats.Reader.ReadAsync(CancellationToken.None)).State);
+    }
+
+    [Fact]
+    public void AliveButStalledTask_IsDifferentFromAnExpiredProcessHeartbeat()
+    {
+        var config = new LetheWakeConfig
+        {
+            Watchdog = new WatchdogConfig { ProgressTimeoutSeconds = 120, StaleThresholdSeconds = 60 }
+        };
+        var clock = new ManualClock();
+        var monitor = new DaemonProgress(new HostConfiguration(config), clock);
+        var clean = new WatchdogMonitorState(false, null, null, null, 0);
+        monitor.Begin("orders", "sync");
+        clock.Advance(110);
+        monitor.Report("orders", "write", 1);
+        clock.Advance(110);
+        var latest = monitor.Snapshot();
+        var healthy = WatchdogEvaluator.Evaluate(latest, config.Watchdog, clean, clock.GetUtcNow(), _ => true);
+        Assert.Equal(WatchdogHealthStatus.Healthy, healthy.Status);
+        monitor.Report("orders", "write", 1); // Repeating a stale counter is not progress.
+        clock.Advance(11);
+        var stalled = WatchdogEvaluator.Evaluate(monitor.Snapshot(), config.Watchdog, clean, clock.GetUtcNow(), _ => true);
+        Assert.Equal(WatchdogHealthStatus.TaskStalled, stalled.Status);
+        Assert.Equal("watchdog_task_stalled", stalled.Code);
+        Assert.True(stalled.ShouldSendAlert);
+        Assert.False(stalled.ShouldPingDeadMansSwitch);
+        clock.Advance(180);
+        var stale = WatchdogEvaluator.Evaluate(latest, config.Watchdog, clean, clock.GetUtcNow(), _ => true);
+        Assert.Equal(WatchdogHealthStatus.HeartbeatStale, stale.Status);
+
+        monitor.Finish("orders", null, new SyncWatermark(null, 99, clock.GetUtcNow()));
+        clock.Advance(600);
+        var idle = monitor.Snapshot();
+        Assert.Null(idle.ActiveTable);
+        Assert.Equal(99, Assert.Single(idle.ProgressByTable!).LastSequence);
+        var recovered = WatchdogEvaluator.Evaluate(idle, config.Watchdog, stalled.NextState, clock.GetUtcNow(), _ => true);
+        Assert.True(recovered.IsRecovery);
+    }
+
+    [Fact]
+    public void ConfigurationFailureAndRestartRequired_AreVisibleEvenWithFreshHeartbeat()
+    {
+        var config = new LetheWakeConfig();
+        var clean = new WatchdogMonitorState(false, null, null, null, 0);
+        var beat = new DaemonProgress(new HostConfiguration(config)).Snapshot();
+        var bad = WatchdogEvaluator.Evaluate(beat with { ConfigReloadError = "configuration_rejected" },
+            config.Watchdog, clean, beat.LastBeatUtc, _ => true);
+        var restart = WatchdogEvaluator.Evaluate(beat with { RestartRequired = true },
+            config.Watchdog, clean, beat.LastBeatUtc, _ => true);
+        Assert.Equal(WatchdogHealthStatus.ConfigurationRejected, bad.Status);
+        Assert.Equal(WatchdogHealthStatus.RestartRequired, restart.Status);
+        Assert.True(bad.ShouldSendAlert);
+        Assert.True(restart.ShouldSendAlert);
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private DateTimeOffset _time = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => _time;
+        public void Advance(int seconds) => _time = _time.AddSeconds(seconds);
+    }
+
+    private sealed class PulseStore : IHeartbeatStore
+    {
+        public System.Threading.Channels.Channel<DaemonHeartbeat> Beats { get; } =
+            System.Threading.Channels.Channel.CreateUnbounded<DaemonHeartbeat>();
+
+        public Task WriteAsync(DaemonHeartbeat heartbeat, CancellationToken ct) =>
+            Beats.Writer.WriteAsync(heartbeat, ct).AsTask();
+
+        public Task<DaemonHeartbeat?> TryReadAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
+
+    [Fact]
     public void WatchdogEvaluator_MissingHeartbeat_RepeatsAlertUntilRecovery()
     {
         var cfg = new WatchdogConfig
@@ -129,6 +246,14 @@ public sealed class WatchdogTests
             Assert.Contains("startup ok", tail, StringComparison.Ordinal);
             Assert.Contains("sync crashed", tail, StringComparison.Ordinal);
             Assert.Contains("InvalidOperationException: boom_detail", tail, StringComparison.Ordinal);
+            var logged = new HeartbeatFileStore(beatPath, logger);
+            await File.WriteAllTextAsync(beatPath, "{");
+            Assert.Null(await logged.TryReadAsync(default));
+            await HeartbeatFileStore.ReadMonitorStateAsync(beatPath, default, logger);
+            Assert.Contains("monitor_read_failed", RollingFileLogger.ReadTailLines(tempDir, maxLines: 100));
+            var cancelled = new CancellationToken(canceled: true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => logged.TryReadAsync(cancelled));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HeartbeatFileStore.ReadMonitorStateAsync(beatPath, cancelled));
         }
         finally
         {

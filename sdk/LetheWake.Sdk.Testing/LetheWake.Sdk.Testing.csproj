@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>LetheWake.Sdk.Testing</PackageId>
+    <Version>1.0.0</Version>
+    <Description>Offline conformance checks and fault injection for LetheWake plugin authors.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/LetheWake.Contracts/LetheWake.Contracts.csproj" />
+    <None Include="../../docs/plugins/SDK.md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+</Project>

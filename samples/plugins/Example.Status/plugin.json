@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 1,
+  "packageId": "example.status",
+  "packageVersion": "1.0.0",
+  "contractMajor": 1,
+  "minContractMinor": 0,
+  "entryAssembly": "Example.Status.dll",
+  "entryType": "Example.Status.PluginFactory",
+  "exports": [
+    {
+      "id": "example.status.map",
+      "role": "transform",
+      "semanticVersion": 1,
+      "optionsVersion": 1,
+      "capabilities": [
+        "transform"
+      ]
+    }
+  ]
+}

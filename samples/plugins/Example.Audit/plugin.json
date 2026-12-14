@@ -1,0 +1,22 @@
+{
+  "manifestVersion": 1,
+  "packageId": "example.audit",
+  "packageVersion": "1.0.0",
+  "contractMajor": 1,
+  "minContractMinor": 0,
+  "entryAssembly": "Example.Audit.dll",
+  "entryType": "Example.Audit.PluginFactory",
+  "exports": [
+    {
+      "id": "example.audit.ledger",
+      "role": "sink",
+      "semanticVersion": 1,
+      "optionsVersion": 1,
+      "capabilities": [
+        "write",
+        "verify",
+        "appendOnly"
+      ]
+    }
+  ]
+}

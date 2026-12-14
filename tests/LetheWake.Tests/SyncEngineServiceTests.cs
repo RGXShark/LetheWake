@@ -46,7 +46,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -78,7 +78,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -107,7 +107,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -138,7 +138,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -167,7 +167,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -195,7 +195,7 @@ public sealed class SyncEngineServiceTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -203,7 +203,7 @@ public sealed class SyncEngineServiceTests
         }
     }
 
-    private static LetheWakeConfig CreateConfig(string stateDbPath)
+    internal static LetheWakeConfig CreateConfig(string stateDbPath)
     {
         return new LetheWakeConfig
         {
@@ -232,7 +232,7 @@ public sealed class SyncEngineServiceTests
                     SourceName = "mes_oracle",
                     SourceTable = "WORK_ORDER",
                     TargetTable = "ods_mes_work_order",
-                    Columns = ["ORDER_ID", "QTY"],
+                    Columns = ["ORDER_ID", "QTY", "CREATE_TIME", "UPDATE_TIME"],
                     PrimaryKeys = ["ORDER_ID"],
                     PartitionColumn = "CREATE_TIME",
                     UpdateTimeColumn = "UPDATE_TIME",
@@ -244,7 +244,7 @@ public sealed class SyncEngineServiceTests
         };
     }
 
-    private sealed class FakeSourceAdapter : ISourceAdapter
+    internal class FakeSourceAdapter : ISourceAdapter
     {
         public SourceKind Kind => SourceKind.Oracle;
         public int AckCount { get; private set; }
@@ -261,7 +261,9 @@ public sealed class SyncEngineServiceTests
             ColumnSchema[] cols =
             [
                 new("ORDER_ID", CanonicalType.Int64, "NUMBER", false, 18, 0, IsPrimaryKey: true),
-                new("QTY", CanonicalType.Decimal, "NUMBER", true, 18, 4)
+                new("QTY", CanonicalType.Decimal, "NUMBER", true, 18, 4),
+                new("CREATE_TIME", CanonicalType.DateTime, "DATE", false),
+                new("UPDATE_TIME", CanonicalType.DateTime, "DATE", true)
             ];
             return Task.FromResult(new TableSchema(table.SourceSchema, table.SourceTable, cols, "fake-fp"));
         }
@@ -279,7 +281,7 @@ public sealed class SyncEngineServiceTests
             return Task.FromResult(splits);
         }
 
-        public async IAsyncEnumerable<RowRecord> ReadSplitAsync(
+        public virtual async IAsyncEnumerable<RowRecord> ReadSplitAsync(
             SourceConnectionConfig connection,
             TableSyncConfig table,
             SplitSpec split,
@@ -289,18 +291,18 @@ public sealed class SyncEngineServiceTests
             var wm = new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
             if (split.SplitId == "s0")
             {
-                yield return new RowRecord([1L, 10m], RowOperation.Upsert, wm);
-                yield return new RowRecord([2L, 20m], RowOperation.Upsert, wm);
-                yield return new RowRecord([3L, 30m], RowOperation.Upsert, wm);
+                yield return new RowRecord([1L, 10m, wm.Date, wm.DateTime], RowOperation.Upsert, wm);
+                yield return new RowRecord([2L, 20m, wm.Date, wm.DateTime], RowOperation.Upsert, wm);
+                yield return new RowRecord([3L, 30m, wm.Date, wm.DateTime], RowOperation.Upsert, wm);
             }
             else
             {
-                yield return new RowRecord([4L, 40m], RowOperation.Upsert, wm);
-                yield return new RowRecord([5L, 50m], RowOperation.Upsert, wm);
+                yield return new RowRecord([4L, 40m, wm.Date, wm.DateTime], RowOperation.Upsert, wm);
+                yield return new RowRecord([5L, 50m, wm.Date, wm.DateTime], RowOperation.Upsert, wm);
             }
         }
 
-        public async IAsyncEnumerable<RowRecord> ReadIncrementalAsync(
+        public virtual async IAsyncEnumerable<RowRecord> ReadIncrementalAsync(
             SourceConnectionConfig connection,
             TableSyncConfig table,
             SyncWatermark? watermark,
@@ -308,21 +310,24 @@ public sealed class SyncEngineServiceTests
         {
             await Task.Yield();
             var wm = new DateTimeOffset(2026, 12, 10, 12, 5, 0, TimeSpan.Zero);
-            yield return new RowRecord([2L, 25m], RowOperation.Upsert, wm, 98L);
-            yield return new RowRecord([3L, null], RowOperation.Delete, wm, 99L);
+            yield return new RowRecord([2L, 25m, wm.Date, wm.DateTime], RowOperation.Upsert, wm, 98L);
+            yield return new RowRecord([3L, null, wm.Date, wm.DateTime], RowOperation.Delete, wm, 99L);
         }
 
-        public async IAsyncEnumerable<RowRecord> ReadPartitionAsync(
+        public virtual async IAsyncEnumerable<RowRecord> ReadPartitionAsync(
             SourceConnectionConfig connection,
             TableSyncConfig table,
             DateOnly partitionDay,
             [EnumeratorCancellation] CancellationToken ct)
         {
             await Task.Yield();
-            yield return new RowRecord([10L, 100m]);
+            for (var i = 0; i < 100; i++)
+            {
+                yield return new RowRecord([i, 10m, partitionDay.ToDateTime(TimeOnly.MinValue), null]);
+            }
         }
 
-        public Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
+        public virtual Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
             SourceConnectionConfig connection,
             TableSyncConfig table,
             DateOnly fromDay,
@@ -336,7 +341,7 @@ public sealed class SyncEngineServiceTests
             return Task.FromResult(fps);
         }
 
-        public Task AcknowledgeWatermarkAsync(
+        public virtual Task AcknowledgeWatermarkAsync(
             SourceConnectionConfig connection,
             TableSyncConfig table,
             SyncWatermark watermark,
@@ -347,7 +352,7 @@ public sealed class SyncEngineServiceTests
         }
     }
 
-    private sealed class FakeDorisSink : IDorisSink
+    internal class FakeDorisSink : IDorisSink
     {
         public List<(string Label, string? TemporaryPartition)> StreamLoads { get; } = [];
         public List<(DateOnly Day, string TempPartition)> ReplacedPartitions { get; } = [];
@@ -355,7 +360,7 @@ public sealed class SyncEngineServiceTests
 
         public Task TestConnectionAsync(DorisSinkConfig sink, CancellationToken ct) => Task.CompletedTask;
 
-        public Task<StreamLoadResult> WriteStreamLoadAsync(
+        public virtual Task<StreamLoadResult> WriteStreamLoadAsync(
             DorisSinkConfig sink,
             TableSyncConfig table,
             ReadOnlyMemory<byte> payload,
@@ -398,7 +403,7 @@ public sealed class SyncEngineServiceTests
             return output.ToArray();
         }
 
-        public Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
+        public virtual Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
             DorisSinkConfig sink,
             TableSyncConfig table,
             DateOnly fromDay,
@@ -407,10 +412,17 @@ public sealed class SyncEngineServiceTests
         {
             IReadOnlyList<PartitionFingerprint> fps =
             [
-                new PartitionFingerprint(toDay, 99, 990m)
+                ReplacedPartitions.Any(x => x.Day == toDay) ? new PartitionFingerprint(toDay, 100, 1000m) : new PartitionFingerprint(toDay, 99, 990m)
             ];
             return Task.FromResult(fps);
         }
+
+        public virtual Task<IReadOnlyList<PartitionFingerprint>> ComputeTemporaryFingerprintsAsync(
+            DorisSinkConfig sink, TableSyncConfig table, DateOnly day, string name, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<PartitionFingerprint>>([new(day, 100, 1000m)]);
+
+        public virtual Task<bool?> TemporaryPartitionExistsAsync(DorisSinkConfig sink, TableSyncConfig table, string name, CancellationToken ct) =>
+            Task.FromResult<bool?>(!ReplacedPartitions.Any(x => x.TempPartition == name));
 
         public Task<string> CreateTemporaryPartitionAsync(
             DorisSinkConfig sink,
@@ -421,7 +433,7 @@ public sealed class SyncEngineServiceTests
             return Task.FromResult($"tp_{partitionDay:yyyyMMdd}_fake");
         }
 
-        public Task ReplacePartitionWithTemporaryAsync(
+        public virtual Task ReplacePartitionWithTemporaryAsync(
             DorisSinkConfig sink,
             TableSyncConfig table,
             DateOnly partitionDay,
@@ -432,13 +444,13 @@ public sealed class SyncEngineServiceTests
             return Task.CompletedTask;
         }
 
-        public Task DropTemporaryPartitionIfExistsAsync(
+        public virtual Task DropTemporaryPartitionIfExistsAsync(
             DorisSinkConfig sink,
             TableSyncConfig table,
             string temporaryPartitionName,
             CancellationToken ct) => Task.CompletedTask;
 
-        public Task RefreshMaterializedViewsAsync(
+        public virtual Task RefreshMaterializedViewsAsync(
             DorisSinkConfig sink,
             IReadOnlyList<string> materializedViews,
             CancellationToken ct)
@@ -447,10 +459,12 @@ public sealed class SyncEngineServiceTests
             return Task.CompletedTask;
         }
 
-        public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<DorisMaterializedViewStatus>>([]);
+        public virtual Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DorisMaterializedViewStatus>>([
+                new("dws_mes_order_wide", sink.Database, "NORMAL", true, "AUTO", "SUCCESS", DateTimeOffset.UtcNow.ToString("O"), null, null)
+            ]);
 
-        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+        public virtual Task ExecuteWideTableCommandAsync(DorisSinkConfig sink, WideTableConfig definition, CancellationToken ct) => Task.CompletedTask;
 
         public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
 

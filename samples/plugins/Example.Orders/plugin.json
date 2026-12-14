@@ -1,0 +1,24 @@
+{
+  "manifestVersion": 1,
+  "packageId": "example.orders",
+  "packageVersion": "1.0.0",
+  "contractMajor": 1,
+  "minContractMinor": 0,
+  "entryAssembly": "Example.Orders.dll",
+  "entryType": "Example.Orders.PluginFactory",
+  "exports": [
+    {
+      "id": "example.orders.ndjson",
+      "role": "source",
+      "semanticVersion": 1,
+      "optionsVersion": 1,
+      "capabilities": [
+        "describe",
+        "preview",
+        "full",
+        "orderedSequence",
+        "appendOnly"
+      ]
+    }
+  ]
+}

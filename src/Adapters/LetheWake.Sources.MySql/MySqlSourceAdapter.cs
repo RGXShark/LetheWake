@@ -11,7 +11,7 @@ namespace LetheWake.Sources.MySql;
 /// MySQL source adapter (WMS / OA databases) backed by MySqlConnector.
 /// All SQL emission is delegated to MySqlSqlWriter (NameGuard-checked, parameterized).
 /// </summary>
-public sealed class MySqlSourceAdapter : ISourceAdapter
+public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary
 {
     public SourceKind Kind => SourceKind.MySql;
 
@@ -19,8 +19,25 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
     {
         await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
-        await using var cmd = new MySqlCommand("SELECT 1", conn);
+        await using var cmd = CreateCommand(conn, MySqlSqlWriter.WriteProbe(), connection.CommandTimeoutSeconds);
         _ = await cmd.ExecuteScalarAsync(ct);
+    }
+
+    public async Task<SyncWatermark> CaptureBoundaryAsync(
+        SourceConnectionConfig connection, TableSyncConfig table, CancellationToken ct)
+    {
+        if (table.IncrementalStrategy != IncrementalStrategy.UpdateTime)
+        {
+            throw new InvalidOperationException("mysql_incremental_strategy_unsupported");
+        }
+
+        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
+        await conn.OpenAsync(ct);
+        await using var cmd = CreateCommand(conn, MySqlSqlWriter.WriteSourceTimeQuery(), connection.CommandTimeoutSeconds);
+        var clock = await cmd.ExecuteScalarAsync(ct);
+        return clock is DateTime time
+            ? new SyncWatermark(new DateTimeOffset(time), null, DateTimeOffset.UtcNow)
+            : throw new InvalidOperationException("source_clock_unavailable");
     }
 
     public async Task<TableSchema> DescribeTableAsync(
@@ -47,6 +64,22 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
             var isPk = !reader.IsDBNull(6) && reader.GetString(6).Equals("PRI", StringComparison.OrdinalIgnoreCase);
 
             var canonical = MySqlSqlWriter.MapNativeType(nativeType);
+            if (reader.GetString(7).Contains("unsigned", StringComparison.OrdinalIgnoreCase))
+            {
+                if (nativeType.Equals("bigint", StringComparison.OrdinalIgnoreCase))
+                {
+                    canonical = CanonicalType.Decimal;
+                    precision = 20;
+                    scale = 0;
+                }
+                else if (canonical == CanonicalType.Int32)
+                {
+                    canonical = CanonicalType.Int64;
+                }
+
+                nativeType += " unsigned";
+            }
+
             cols.Add(new ColumnSchema(name, canonical, nativeType, nullable, precision, scale, maxLen, isPk));
         }
 
@@ -86,19 +119,9 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
                 return [new FullScanSplit("full_0")];
             }
 
-            var span = maxId - minId + 1;
-            var step = Math.Max(1L, (span + desiredSplits - 1) / desiredSplits);
-            var splits = new List<SplitSpec>(desiredSplits);
-
-            for (var start = minId; start <= maxId; start += step)
-            {
-                var end = Math.Min(maxId, start + step - 1);
-                splits.Add(new NumericRangeSplit($"pk_{splits.Count:D3}", pkCol, start, end));
-            }
-
-            return splits;
+            return SourceReadWindow.NumericSplits(pkCol, minId, maxId, desiredSplits);
         }
-        catch
+        catch (MySqlException) when (!ct.IsCancellationRequested)
         {
             return [new FullScanSplit("full_0")];
         }
@@ -119,13 +142,17 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
         var updateOrdinal = FindColumnIndex(table.Columns, table.UpdateTimeColumn);
         var colCount = table.Columns.Count;
+        var decimalColumns = Enumerable.Range(0, colCount)
+            .Select(i => reader.GetDataTypeName(i).Equals("DECIMAL", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
 
         while (await reader.ReadAsync(ct))
         {
             var values = new object?[colCount];
             for (var i = 0; i < colCount; i++)
             {
-                values[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                values[i] = reader.IsDBNull(i) ? null
+                    : decimalColumns[i] ? reader.GetMySqlDecimal(i).ToString() : reader.GetValue(i);
             }
 
             yield return new RowRecord(values, RowOperation.Upsert, ExtractWatermarkTime(values, updateOrdinal));
@@ -138,14 +165,17 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         SyncWatermark? watermark,
         CancellationToken ct)
     {
+        if (table.IncrementalStrategy != IncrementalStrategy.UpdateTime)
+        {
+            throw new InvalidOperationException("mysql_incremental_strategy_unsupported");
+        }
         if (string.IsNullOrWhiteSpace(table.UpdateTimeColumn))
         {
             throw new InvalidOperationException(
                 $"MySQL table '{table.Name}' requires UpdateTimeColumn for incremental sync.");
         }
 
-        var since = watermark?.LastUpdateTime?.LocalDateTime.AddSeconds(-Math.Max(0, table.LookbackSeconds))
-            ?? DateTime.Now.AddDays(-1);
+        var since = SourceReadWindow.Since(table, watermark);
         var split = new UpdateTimeSinceSplit("inc_updatetime", table.UpdateTimeColumn, since);
 
         return ReadSplitAsync(connection, table, split, ct);
@@ -190,7 +220,7 @@ public sealed class MySqlSourceAdapter : ISourceAdapter
         {
             var day = DateOnly.FromDateTime(reader.GetDateTime(0));
             var count = reader.GetInt64(1);
-            decimal? checksum = reader.IsDBNull(2) ? null : reader.GetDecimal(2);
+            decimal? checksum = reader.IsDBNull(2) ? null : ExactDecimal.Parse(reader.GetMySqlDecimal(2).ToString());
             long? hashSum = reader.IsDBNull(3) ? null : reader.GetInt64(3);
             results.Add(new PartitionFingerprint(day, count, checksum, hashSum));
         }

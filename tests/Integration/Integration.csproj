@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RestoreSources>$(MSBuildThisFileDirectory)</RestoreSources>
+    <Flavor Condition="'$(Flavor)' == ''">current</Flavor>
+    <Harness Condition="'$(Harness)' == ''">Live</Harness>
+    <Built Condition="'$(Flavor)' == 'baseline'">../../artifacts/plugin-migration/baseline/Tests</Built>
+    <Built Condition="'$(Flavor)' == 'current'">../LetheWake.Tests/bin/Release/net11.0</Built>
+    <AssemblyName>LetheWake.Qa.$(Harness)</AssemblyName>
+    <DefineConstants Condition="'$(Flavor)' == 'current'">$(DefineConstants);CURRENT</DefineConstants>
+    <OutputPath>bin/$(Flavor)/$(Harness)/</OutputPath>
+    <IntermediateOutputPath>obj/$(Flavor)/$(Harness)/</IntermediateOutputPath>
+  </PropertyGroup>
+  <Target Name="RequireFrozenBinaries" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(Built)/LetheWake.Core.dll')" Text="Build the test project or provide a frozen baseline/Tests directory first." />
+  </Target>
+  <ItemGroup>
+    <Compile Include="IsolatedRun.cs;$(Harness).cs" />
+    <Compile Include="ConcurrentSoak.cs" Condition="'$(Harness)' == 'Perf'" />
+    <Compile Include="WideBench.cs" Condition="'$(Harness)' == 'Perf' and '$(Flavor)' == 'current'" />
+    <Reference Include="$(Built)/LetheWake.PluginHost.dll" Condition="'$(Harness)' == 'Perf' and '$(Flavor)' == 'current'" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Reference Include="$(Built)/LetheWake.Contracts.dll;$(Built)/LetheWake.Core.dll;$(Built)/LetheWake.Sink.Doris.dll;$(Built)/LetheWake.Sources.MySql.dll;$(Built)/LetheWake.Sources.Oracle.dll;$(Built)/LetheWake.Storage.Sqlite.dll" />
+    <Reference Include="$(Built)/MySqlConnector.dll;$(Built)/Oracle.ManagedDataAccess.dll;$(Built)/Microsoft.Data.Sqlite.dll;$(Built)/SQLitePCLRaw.*.dll;$(Built)/System.*.dll" />
+    <None Include="$(Built)/runtimes/win-x64/native/e_sqlite3.dll" Link="e_sqlite3.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(Built)/runtimes/linux-x64/native/libe_sqlite3.so" Link="libe_sqlite3.so" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

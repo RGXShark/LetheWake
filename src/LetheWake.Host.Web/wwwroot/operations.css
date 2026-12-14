@@ -1,0 +1,238 @@
+/* Operational drawers share the console's light dividers and text hierarchy. */
+.ops-bar,
+.ops-buttons,
+.ops-action,
+.ops-time,
+.ops-tabs,
+.ops-query,
+.ops-searchbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ops-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.ops-action {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.ops-action strong {
+  font-weight: 500;
+}
+.ops-action svg,
+.ops-query svg {
+  flex: none;
+}
+.ops-muted {
+  color: var(--muted);
+}
+.ops-error {
+  color: var(--signal);
+}
+.ops-warning {
+  color: var(--warn);
+}
+
+.ops-task {
+  display: grid;
+  gap: 8px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.ops-task:first-child {
+  padding-top: 0;
+}
+.ops-task:last-child {
+  border-bottom: none;
+}
+.ops-target,
+.ops-time,
+.ops-result,
+.ops-beat,
+.ops-log-bottom,
+.ops-section dd {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.ops-target {
+  font-size: 13px;
+  color: var(--ink);
+}
+.ops-time,
+.ops-beat,
+.ops-log-bottom {
+  color: var(--sub);
+}
+.ops-time {
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.ops-result {
+  white-space: pre-wrap;
+}
+.ops-result:not(.ops-error) {
+  color: var(--sub);
+}
+.ops-beat {
+  margin-top: 5px;
+}
+.ops-watch .ops-result {
+  margin-top: 7px;
+}
+
+.ops-watch {
+  display: grid;
+  gap: 14px;
+  padding-bottom: 20px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ops-buttons {
+  flex-wrap: wrap;
+}
+.ops-tabs {
+  gap: 18px;
+}
+.ops-tabs button {
+  background: none;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  padding: 6px 0;
+  color: var(--sub);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ops-tabs button:hover,
+.ops-tabs button[aria-pressed='true'] {
+  color: var(--ink);
+}
+.ops-tabs button[aria-pressed='true'] {
+  border-color: currentColor;
+}
+.ops-searchbar {
+  margin: 12px 0;
+}
+.ops-query {
+  color: var(--sub);
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  flex: 1;
+}
+
+.ops-query:focus-within {
+  border-color: var(--ink);
+}
+.ops-query input {
+  min-width: 0;
+  width: 100%;
+  flex: 1;
+  padding: 8px 0;
+  background: transparent;
+  border: 0;
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.ops-query input::placeholder {
+  color: var(--muted);
+}
+#ops-log-error {
+  margin-bottom: 10px;
+}
+.ops-viewer {
+  height: clamp(200px, 48dvh, 720px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 11px 13px;
+  background: var(--field);
+  font: 12px/1.7 var(--mono);
+  color: var(--ink);
+}
+
+.ops-log-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-height: 1.7em;
+}
+.ops-log-line + .ops-log-line {
+  margin-top: 4px;
+}
+.ops-log-bottom {
+  margin-top: 9px;
+  min-height: 32px;
+}
+
+.ops-section + .ops-section {
+  padding-top: 24px;
+  margin-top: 22px;
+  border-top: 1px solid var(--line);
+}
+
+.ops-section h3 {
+  margin: 0 0 12px;
+}
+.ops-section dl {
+  margin: 0;
+}
+.ops-section dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 35%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 14px;
+  padding: 6px 0;
+}
+.ops-section dt {
+  color: var(--sub);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ops-section dd {
+  margin: 0;
+  color: var(--ink);
+}
+
+@media (max-width: 520px) {
+  .ops-tabs {
+    gap: 13px;
+  }
+  .ops-section dl > div {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .ops-viewer {
+    height: clamp(180px, 40dvh, 480px);
+  }
+  .ops-query input {
+    font-size: 16px;
+  }
+}
+
+@media (pointer: coarse) {
+  .ops-tabs button,
+  .ops-buttons button,
+  .ops-task button,
+  #ops-log-refresh,
+  #ops-log-latest {
+    min-height: 44px;
+  }
+  #ops-log-refresh {
+    min-width: 44px;
+  }
+}

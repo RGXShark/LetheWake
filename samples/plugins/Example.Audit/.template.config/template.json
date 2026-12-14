@@ -1,0 +1,17 @@
+{
+  "author": "Semevia",
+  "classifications": [
+    "LetheWake",
+    "Plugin"
+  ],
+  "identity": "LetheWake.Template.Example.Audit",
+  "name": "LetheWake sink plugin",
+  "shortName": "lethewake-sink",
+  "sourceName": "Example.Audit",
+  "defaultName": "Example.Audit",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  }
+}

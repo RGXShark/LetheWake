@@ -150,7 +150,10 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             {
                 IncrementalStrategy = IncrementalStrategy.OracleMlog,
                 OracleMlogTable = "MLOG$_WORK_ORDER",
-                PurgeOracleMlogAfterSync = true
+                PurgeOracleMlogAfterSync = true,
+                DedicatedOracleMlog = true,
+                Initialization = InitializationMode.FromSequence,
+                InitialSequence = 0
             };
             var mlogTargetId = histOrderId + 1;
             await sourceDb.SimulateMlogUpdateAndDeleteAsync(updateId: histOrderId, deleteId: mlogTargetId);
@@ -289,7 +292,8 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(stateDbPath);
+            TestDatabase.Release(sourceDbPath, source: true);
             if (Directory.Exists(workDir))
             {
                 Directory.Delete(workDir, recursive: true);
@@ -355,6 +359,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                         SourceName = "mem",
                         SourceTable = "BENCH",
                         TargetTable = "ods_bench",
+                        PrimaryKeys = ["ORDER_ID"],
                         Columns = ["ORDER_ID", "CREATE_TIME", "UPDATE_TIME", "QTY", "STATUS"],
                         Parallelism = 4,
                         WriteParallelism = 4,
@@ -380,7 +385,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestDatabase.Release(dbPath);
             if (File.Exists(dbPath))
             {
                 File.Delete(dbPath);
@@ -461,7 +466,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             Task.CompletedTask;
         public Task<IReadOnlyList<DorisMaterializedViewStatus>> ListMaterializedViewsAsync(DorisSinkConfig sink, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<DorisMaterializedViewStatus>>([]);
-        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+        public Task ExecuteWideTableCommandAsync(DorisSinkConfig sink, WideTableConfig definition, CancellationToken ct) => Task.CompletedTask;
         public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
         public Task<WideTablePreviewResult> PreviewWideTableAsync(DorisSinkConfig sink, string wideTableName, int limit, CancellationToken ct) =>
             Task.FromResult(new WideTablePreviewResult(wideTableName, [], []));
@@ -508,9 +513,9 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
 
         public DorisStoredRow? GetRow(long orderId) => _formalRows.TryGetValue(orderId, out var row) ? row : null;
 
-        public IReadOnlyList<PartitionFingerprint> ComputeFingerprints(DateOnly fromDay, DateOnly toDay)
+        public IReadOnlyList<PartitionFingerprint> ComputeFingerprints(DateOnly fromDay, DateOnly toDay, string? temporary = null)
         {
-            return _formalRows.Values
+            return (temporary is null ? _formalRows : _tempPartitions[temporary]).Values
                 .Where(r =>
                 {
                     var d = DateOnly.FromDateTime(r.CreateTime);
@@ -626,7 +631,11 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 var deleteSign = cols[^1];
                 if (deleteSign == "1")
                 {
-                    targetDict.TryRemove(orderId, out _);
+                    var originalTime = DateTime.Parse(cols[1]);
+                    if (targetDict.TryGetValue(orderId, out var existing) && existing.CreateTime == originalTime)
+                    {
+                        targetDict.TryRemove(orderId, out _);
+                    }
                 }
                 else
                 {
@@ -723,6 +732,10 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             DorisSinkConfig sink, TableSyncConfig table, DateOnly fromDay, DateOnly toDay, CancellationToken ct) =>
             Task.FromResult(cluster.ComputeFingerprints(fromDay, toDay));
 
+        public Task<IReadOnlyList<PartitionFingerprint>> ComputeTemporaryFingerprintsAsync(
+            DorisSinkConfig sink, TableSyncConfig table, DateOnly day, string name, CancellationToken ct) =>
+            Task.FromResult(cluster.ComputeFingerprints(day, day, name));
+
         public Task<string> CreateTemporaryPartitionAsync(
             DorisSinkConfig sink, TableSyncConfig table, DateOnly partitionDay, CancellationToken ct) =>
             Task.FromResult(cluster.CreateTemporaryPartition(partitionDay));
@@ -769,7 +782,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             return Task.FromResult(list);
         }
 
-        public Task ExecuteDorisSqlAsync(DorisSinkConfig sink, string sql, CancellationToken ct) => Task.CompletedTask;
+        public Task ExecuteWideTableCommandAsync(DorisSinkConfig sink, WideTableConfig definition, CancellationToken ct) => Task.CompletedTask;
 
         public Task DropMaterializedViewIfExistsAsync(DorisSinkConfig sink, string materializedViewName, CancellationToken ct) => Task.CompletedTask;
 
@@ -806,6 +819,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 CREATE TABLE mlog_work_order (
                     SEQUENCE_NO INTEGER PRIMARY KEY AUTOINCREMENT,
                     ORDER_ID    INTEGER NOT NULL,
+                    CREATE_TIME TEXT NULL,
                     DMLTYPE     TEXT NOT NULL
                 );
                 """, conn);
@@ -880,14 +894,14 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
         public async Task SimulateMlogUpdateAndDeleteAsync(long updateId, long deleteId)
         {
             await UpdateOrderAsync(updateId, null, "MLOG_UPDATED", bumpUpdateTime: false);
-            await HardDeleteOrderAsync(deleteId);
 
             await using var conn = new SqliteConnection(_connStr);
             await conn.OpenAsync();
             await using var cmd = new SqliteCommand("""
                 INSERT INTO mlog_work_order (ORDER_ID, DMLTYPE) VALUES ($u1, 'U');
                 INSERT INTO mlog_work_order (ORDER_ID, DMLTYPE) VALUES ($u1, 'U');
-                INSERT INTO mlog_work_order (ORDER_ID, DMLTYPE) VALUES ($d1, 'D');
+                INSERT INTO mlog_work_order (ORDER_ID, DMLTYPE, CREATE_TIME) SELECT ORDER_ID, 'D', CREATE_TIME FROM work_order WHERE ORDER_ID=$d1;
+                DELETE FROM work_order WHERE ORDER_ID=$d1;
                 """, conn);
             cmd.Parameters.AddWithValue("$u1", updateId);
             cmd.Parameters.AddWithValue("$d1", deleteId);
@@ -986,12 +1000,12 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                 var lastSeq = watermark?.LastSequence ?? 0L;
                 await using var cmd = new SqliteCommand("""
                     WITH latest AS (
-                        SELECT ORDER_ID, DMLTYPE, SEQUENCE_NO,
+                        SELECT ORDER_ID, DMLTYPE, SEQUENCE_NO, CREATE_TIME,
                                ROW_NUMBER() OVER (PARTITION BY ORDER_ID ORDER BY SEQUENCE_NO DESC) AS rn
                         FROM mlog_work_order
                         WHERE SEQUENCE_NO > $seq
                     )
-                    SELECT COALESCE(w.ORDER_ID, l.ORDER_ID), w.CREATE_TIME, w.UPDATE_TIME, w.QTY, w.STATUS, l.DMLTYPE, l.SEQUENCE_NO
+                    SELECT COALESCE(w.ORDER_ID, l.ORDER_ID), COALESCE(w.CREATE_TIME, l.CREATE_TIME), w.UPDATE_TIME, w.QTY, w.STATUS, l.DMLTYPE, l.SEQUENCE_NO
                     FROM latest l
                     LEFT JOIN work_order w ON w.ORDER_ID = l.ORDER_ID
                     WHERE l.rn = 1
@@ -1006,7 +1020,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
                     var seq = reader.GetInt64(6);
                     var op = dml == "D" ? RowOperation.Delete : RowOperation.Upsert;
                     object?[] vals = op == RowOperation.Delete
-                        ? [reader.GetInt64(0), null, null, null, null]
+                        ? [reader.GetInt64(0), DateTime.Parse(reader.GetString(1)), null, null, null]
                         : [reader.GetInt64(0), DateTime.Parse(reader.GetString(1)), DateTime.Parse(reader.GetString(2)), Convert.ToDecimal(reader.GetDouble(3)), reader.GetString(4)];
                     yield return new RowRecord(vals, op, WatermarkSequence: seq);
                 }

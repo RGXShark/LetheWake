@@ -16,11 +16,13 @@ public sealed class HeartbeatFileStore : IHeartbeatStore
     };
 
     private readonly string _filePath;
+    private readonly IDiagnosticLog? _log;
 
-    public HeartbeatFileStore(string filePath)
+    public HeartbeatFileStore(string filePath, IDiagnosticLog? log = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         _filePath = Path.GetFullPath(filePath);
+        _log = log;
     }
 
     public string FilePath => _filePath;
@@ -50,53 +52,46 @@ public sealed class HeartbeatFileStore : IHeartbeatStore
     public async Task WriteAsync(DaemonHeartbeat heartbeat, CancellationToken ct)
     {
         var json = JsonSerializer.Serialize(heartbeat, s_jsonOptions);
-        await WriteAtomicallyAsync(_filePath, json, ct);
+        await WriteAtomicallyAsync(_filePath, json, ct, _log);
     }
 
-    public async Task<DaemonHeartbeat?> TryReadAsync(CancellationToken ct)
+    public Task<DaemonHeartbeat?> TryReadAsync(CancellationToken ct) =>
+        ReadAsync<DaemonHeartbeat>(_filePath, ct, _log);
+
+    public static async Task<WatchdogMonitorState> ReadMonitorStateAsync(string filePath, CancellationToken ct,
+        IDiagnosticLog? log = null) =>
+        await ReadAsync<WatchdogMonitorState>(filePath, ct, log) ?? new WatchdogMonitorState(false, null, null, null, 0);
+
+    private static async Task<T?> ReadAsync<T>(string filePath, CancellationToken ct, IDiagnosticLog? log) where T : class
     {
-        if (!File.Exists(_filePath))
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            // FileShare.Delete lets a daemon replace its heartbeat while the watchdog reads the prior snapshot.
+            await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
+            return await JsonSerializer.DeserializeAsync<T>(stream, s_jsonOptions, ct)
+                ?? throw new JsonException("invalid_heartbeat_document");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
         }
-
-        try
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            var json = await File.ReadAllTextAsync(_filePath, Encoding.UTF8, ct);
-            return JsonSerializer.Deserialize<DaemonHeartbeat>(json, s_jsonOptions);
-        }
-        catch
-        {
+            log?.Error($"monitor_read_failed: {filePath}", ex);
             return null;
         }
     }
 
-    public static async Task<WatchdogMonitorState> ReadMonitorStateAsync(string filePath, CancellationToken ct)
-    {
-        if (!File.Exists(filePath))
-        {
-            return new WatchdogMonitorState(false, null, null, null, 0);
-        }
-
-        try
-        {
-            var json = await File.ReadAllTextAsync(filePath, Encoding.UTF8, ct);
-            return JsonSerializer.Deserialize<WatchdogMonitorState>(json, s_jsonOptions)
-                ?? new WatchdogMonitorState(false, null, null, null, 0);
-        }
-        catch
-        {
-            return new WatchdogMonitorState(false, null, null, null, 0);
-        }
-    }
-
-    public static async Task WriteMonitorStateAsync(string filePath, WatchdogMonitorState state, CancellationToken ct)
+    public static async Task WriteMonitorStateAsync(string filePath, WatchdogMonitorState state, CancellationToken ct,
+        IDiagnosticLog? log = null)
     {
         var json = JsonSerializer.Serialize(state, s_jsonOptions);
-        await WriteAtomicallyAsync(Path.GetFullPath(filePath), json, ct);
+        await WriteAtomicallyAsync(Path.GetFullPath(filePath), json, ct, log);
     }
 
-    private static async Task WriteAtomicallyAsync(string targetPath, string content, CancellationToken ct)
+    private static async Task WriteAtomicallyAsync(string targetPath, string content, CancellationToken ct, IDiagnosticLog? log)
     {
         var dir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrEmpty(dir))
@@ -118,9 +113,9 @@ public sealed class HeartbeatFileStore : IHeartbeatStore
                 {
                     File.Delete(tmpPath);
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // Ignore best-effort temp cleanup errors.
+                    log?.Error($"monitor_cleanup_failed: {tmpPath}", ex);
                 }
             }
         }

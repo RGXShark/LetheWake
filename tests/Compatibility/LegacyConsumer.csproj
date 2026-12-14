@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Intentionally excluded from the solution. Compile once against frozen DLLs only. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RestoreSources>$(MSBuildThisFileDirectory)</RestoreSources>
+    <Baseline Condition="'$(Baseline)' == ''">../../artifacts/plugin-migration/baseline/Tests</Baseline>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Reference Include="$(Baseline)/LetheWake.Contracts.dll;$(Baseline)/LetheWake.Core.dll;$(Baseline)/LetheWake.Storage.Sqlite.dll;$(Baseline)/lethewake-web.dll;$(Baseline)/LetheWake.RecoveryProbe.dll" />
+    <Reference Include="$(Baseline)/Microsoft.Data.Sqlite.dll;$(Baseline)/SQLitePCLRaw.*.dll" />
+    <None Include="$(Baseline)/runtimes/**/*" Link="runtimes/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

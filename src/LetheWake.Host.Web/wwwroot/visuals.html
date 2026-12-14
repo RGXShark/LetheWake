@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LetheWake · SVG</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/visuals.css">
+  <link rel="stylesheet" href="/catalog.css">
+  <script type="module" src="/catalog.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap catalog-bar">
+      <a class="brand" href="/#overview" aria-label="LetheWake">
+        <svg viewBox="0 0 173 20" aria-hidden="true"><use href="/symbols.svg#wordmark"/></svg>
+      </a>
+      <a class="back" id="catalog-back" href="/#overview"></a>
+      <div class="tools">
+        <a id="catalog-lang" class="tool" hidden></a>
+        <button id="catalog-theme" type="button" class="tool" hidden></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap catalog" id="catalog">
+    <div class="head section">
+      <div class="cap"><h1 id="catalog-title">SVG</h1><span class="small" id="catalog-sample"></span></div>
+      <button type="button" class="btn" id="catalog-all" hidden></button>
+    </div>
+    <div id="catalog-error" class="empty" role="alert" hidden></div>
+    <div id="catalog-content" hidden>
+      <section class="catalog-demo">
+        <div id="catalog-switch" class="catalog-switch">
+          <button type="button" data-demo="flow" aria-controls="catalog-flow"></button>
+          <button type="button" data-demo="lineage" aria-controls="catalog-lineage"></button>
+        </div>
+        <div id="catalog-flow">
+          <div class="plate" id="catalog-plate">
+            <svg class="wires" aria-hidden="true"></svg>
+            <div class="node source">
+              <div class="n-top"><span class="label">ORACLE</span><span id="catalog-source-count" class="value"></span></div>
+              <span class="asset">MES.WORK_ORDER</span>
+            </div>
+            <div class="node target">
+              <div class="n-top"><span class="label">DORIS</span><span id="catalog-target-count" class="value"></span></div>
+              <span class="asset">ods_mes_work_order</span>
+            </div>
+            <div class="annotation" aria-live="polite">
+              <span id="catalog-state" class="state"></span>
+              <div class="difference"><span class="num" id="catalog-diff"></span><span class="unit" id="catalog-unit"></span></div>
+              <span class="ratio" id="catalog-before"></span>
+            </div>
+            <button type="button" class="n-link" id="catalog-downstream"></button>
+          </div>
+        </div>
+        <div id="catalog-lineage" class="wide-scene" hidden></div>
+        <div class="dates" id="catalog-days" role="group"></div>
+      </section>
+      <section class="section">
+        <div class="head">
+          <div class="cap"><h2 id="catalog-icons"></h2><span class="small mono" id="catalog-count" role="status"></span></div>
+          <label class="catalog-filter"><span id="catalog-search-icon"></span><input type="search" class="search" id="catalog-search"></label>
+        </div>
+        <div id="catalog-groups"></div>
+        <p id="catalog-empty" class="empty" hidden></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

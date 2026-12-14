@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="wordmark" viewBox="0 0 173 20">
+    <path fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="bevel" d="M2 1v14l3 3h12 M19 2h16M33 10H20v5l3 3h12 M37 2h17m-8.5 0v17 M57 1v18m0-9h14m0-9v18 M75 2h16M89 10H76v5l3 3h12 M94 1v14l3 3h5l3-3V6v9l3 3h5l3-3V1 M119 19l7-17h3l7 17 M140 1v18m0-9h6l8-9m-8 9 8 9 M156 2h16m-2 8h-13v5l3 3h12"/>
+  </symbol>
+  <symbol id="activity" viewBox="0 0 24 24">
+    <path d="M2 12h5l3-8 4 16 3-8h5"/>
+  </symbol>
+  <symbol id="tasks" viewBox="0 0 24 24">
+    <path d="M10 5h11M10 12h11M10 19h11M2.5 5l1.5 1.5L7 3M2.5 12l1.5 1.5L7 10M3 19h3"/>
+  </symbol>
+  <symbol id="logs" viewBox="0 0 24 24">
+    <path d="M5 3h14v18H5z M8 8h8M8 12h8M8 16h5"/>
+  </symbol>
+  <symbol id="settings" viewBox="0 0 24 24">
+    <path d="M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/>
+  </symbol>
+  <symbol id="moon" viewBox="0 0 24 24">
+    <path d="M20.5 15.4A9 9 0 0 1 8.6 3.5a9 9 0 1 0 11.9 11.9Z"/>
+  </symbol>
+  <symbol id="sun" viewBox="0 0 24 24">
+    <path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>
+  </symbol>
+  <symbol id="language" viewBox="0 0 24 24">
+    <path d="M2 5h12M8 2v3m4 0c-1 6-5 10-10 12M5 8q1 4 6 7m1 6 5-13 5 13m-8-4h6"/>
+  </symbol>
+  <symbol id="search" viewBox="0 0 24 24">
+    <path d="M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0Zm-2 4.5 6 6"/>
+  </symbol>
+  <symbol id="close" viewBox="0 0 24 24">
+    <path d="M5 5l14 14M5 19 19 5"/>
+  </symbol>
+  <symbol id="plus" viewBox="0 0 24 24">
+    <path d="M12 4v16M4 12h16"/>
+  </symbol>
+  <symbol id="minus" viewBox="0 0 24 24">
+    <path d="M4 12h16"/>
+  </symbol>
+  <symbol id="arrow-left" viewBox="0 0 24 24">
+    <path d="M21 12H3m7-7-7 7 7 7"/>
+  </symbol>
+  <symbol id="arrow-right" viewBox="0 0 24 24">
+    <path d="M3 12h18m-7-7 7 7-7 7"/>
+  </symbol>
+  <symbol id="external" viewBox="0 0 24 24">
+    <path d="M6 18 18 6H7m11 0v11"/>
+  </symbol>
+  <symbol id="chevron-down" viewBox="0 0 24 24">
+    <path d="m5 9 7 7 7-7"/>
+  </symbol>
+  <symbol id="chevron-right" viewBox="0 0 24 24">
+    <path d="m9 5 7 7-7 7"/>
+  </symbol>
+  <symbol id="check" viewBox="0 0 24 24">
+    <path d="m4 12 5 5L20 6"/>
+  </symbol>
+  <symbol id="copy" viewBox="0 0 24 24">
+    <path d="M8 8h12v13H8zM4 16H3V3h12v1"/>
+  </symbol>
+  <symbol id="download" viewBox="0 0 24 24">
+    <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>
+  </symbol>
+  <symbol id="save" viewBox="0 0 24 24">
+    <path d="M4 3h13l4 4v14H4zM8 3v6h8V3M8 21v-8h9v8"/>
+  </symbol>
+  <symbol id="trash" viewBox="0 0 24 24">
+    <path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7"/>
+  </symbol>
+  <symbol id="edit" viewBox="0 0 24 24">
+    <path d="M4 16 16.5 3.5l4 4L8 20l-5 1zM14 6l4 4"/>
+  </symbol>
+  <symbol id="refresh" viewBox="0 0 24 24">
+    <path d="M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6"/>
+  </symbol>
+  <symbol id="bell" viewBox="0 0 24 24">
+    <path d="M4 17h16l-2-4V9a6 6 0 1 0-12 0v4zM10 20q2 2 4 0M12 1v2"/>
+  </symbol>
+  <symbol id="alert" viewBox="0 0 24 24">
+    <path d="M12 3 2 21h20ZM12 9v5m0 3v.5"/>
+  </symbol>
+  <symbol id="clock" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 6v6l4 2"/>
+  </symbol>
+  <symbol id="stop" viewBox="0 0 24 24">
+    <path d="M5 5h14v14H5z"/>
+  </symbol>
+  <symbol id="play" viewBox="0 0 24 24">
+    <path d="M6 4v16l14-8z"/>
+  </symbol>
+  <symbol id="database" viewBox="0 0 24 24">
+    <path d="M4 6a8 3 0 0 0 16 0A8 3 0 0 0 4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/>
+  </symbol>
+  <symbol id="table" viewBox="0 0 24 24">
+    <path d="M3 4h18v16H3zM3 9h18M3 14.5h18M10 9v11"/>
+  </symbol>
+  <symbol id="partition" viewBox="0 0 24 24">
+    <path d="M3 5h18v14H3zM9 5v14m6-14v14M12 9v6"/>
+  </symbol>
+  <symbol id="repair" viewBox="0 0 24 24">
+    <path d="M3 5h8v5H3zM3 14h8v5H3zM14 12h7m-3-3 3 3-3 3M15 5h6m-6 14h6"/>
+  </symbol>
+  <symbol id="inspect" viewBox="0 0 24 24">
+    <path d="M3 4h15v5M3 9h6M3 4v16h6M17.5 14a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM16.5 17l4.5 4.5"/>
+  </symbol>
+  <symbol id="sync" viewBox="0 0 24 24">
+    <path d="M3 8h17l-4-4M21 16H4l4 4"/>
+  </symbol>
+  <symbol id="pipeline" viewBox="0 0 24 24">
+    <path d="M2 9h6v6H2zM16 4h6v6h-6zM16 15h6v6h-6zM8 12h4V7h4m-4 5v6h4"/>
+  </symbol>
+  <symbol id="wide" viewBox="0 0 24 24">
+    <path d="M2 3h6v6H2zm0 12h6v6H2zM16 9h6v6h-6zM8 6h4v12H8m4-6h4"/>
+  </symbol>
+  <symbol id="link" viewBox="0 0 24 24">
+    <path d="M10 14l4-4m-2-3 2-2a3.54 3.54 0 0 1 5 5l-3 3m-4 4-2 2a3.54 3.54 0 0 1-5-5l3-3"/>
+  </symbol>
+  <symbol id="code" viewBox="0 0 24 24">
+    <path d="m7 6-5 6 5 6m10-12 5 6-5 6m-3-15-4 18"/>
+  </symbol>
+  <symbol id="eye" viewBox="0 0 24 24">
+    <path d="M2 12q10-14 20 0-10 14-20 0Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/>
+  </symbol>
+  <symbol id="status-ok" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-13 0 3 3 5-6"/>
+  </symbol>
+  <symbol id="status-fail" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v6m0 3v1"/>
+  </symbol>
+  <symbol id="status-warn" viewBox="0 0 24 24">
+    <path d="M12 2 22 12 12 22 2 12zM12 7v6m0 3v1"/>
+  </symbol>
+  <symbol id="status-idle" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-13 0h8"/>
+  </symbol>
+  <symbol id="status-running" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-9-9m0 5v4l3 2"/>
+  </symbol>
+  <symbol id="status-review" viewBox="0 0 24 24">
+    <path d="M19 6a9 9 0 1 0 2 6M19 2v5h-5M8 12l3 3 5-5"/>
+  </symbol>
+  <symbol id="node-source" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/>
+    <circle cx="12" cy="12" r="3" fill="currentColor"/>
+  </symbol>
+  <symbol id="node-target" viewBox="0 0 24 24">
+    <path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM18 12a6 6 0 1 1-12 0 6 6 0 1 1 12 0Z"/>
+    <circle cx="12" cy="12" r="3" fill="currentColor"/>
+  </symbol>
+  <symbol id="day-ok" viewBox="0 0 24 24">
+    <path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z" fill="currentColor"/>
+  </symbol>
+  <symbol id="day-review" viewBox="0 0 24 24">
+    <path d="M19 12a7 7 0 1 1-14 0 7 7 0 1 1 14 0Z"/>
+  </symbol>
+  <symbol id="day-fail" viewBox="0 0 24 24">
+    <path d="M12 4 20 12 12 20 4 12Z" fill="currentColor"/>
+  </symbol>
+  <symbol id="day-unknown" viewBox="0 0 24 24">
+    <path d="M7 12h10"/>
+  </symbol>
+</svg>

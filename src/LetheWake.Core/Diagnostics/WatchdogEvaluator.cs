@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using LetheWake.Contracts;
+using LetheWake.Core.Localization;
 
 namespace LetheWake.Core.Diagnostics;
 
@@ -14,13 +15,14 @@ public static class WatchdogEvaluator
         WatchdogConfig config,
         WatchdogMonitorState previousState,
         DateTimeOffset nowUtc,
-        Func<int, bool>? isProcessAlive = null)
+        Func<int, bool>? isProcessAlive = null,
+        AppLanguage language = AppLanguage.EnUs)
     {
         var processProbe = isProcessAlive ?? DefaultIsProcessAlive;
         var staleSeconds = Math.Max(30, config.StaleThresholdSeconds);
         var repeatSeconds = Math.Max(30, config.RepeatAlertIntervalSeconds);
 
-        var (status, code, detail) = AssessHealth(heartbeat, config, nowUtc, staleSeconds, processProbe);
+        var (status, code, detail) = AssessHealth(heartbeat, config, nowUtc, staleSeconds, processProbe, language);
 
         if (status == WatchdogHealthStatus.Healthy)
         {
@@ -78,7 +80,8 @@ public static class WatchdogEvaluator
         WatchdogConfig config,
         DateTimeOffset nowUtc,
         int staleSeconds,
-        Func<int, bool> isProcessAlive)
+        Func<int, bool> isProcessAlive,
+        AppLanguage language)
     {
         if (heartbeat is null)
         {
@@ -123,6 +126,33 @@ public static class WatchdogEvaluator
                 WatchdogHealthStatus.HeartbeatStale,
                 "watchdog_heartbeat_stale",
                 $"Main daemon PID={heartbeat.ProcessId} heartbeat is stale ({ageSeconds:F0}s > {effectiveThreshold}s). Process may be hung or deadlocked.");
+        }
+
+        if (heartbeat.ActiveTable is { } table && heartbeat.LastProgressUtc is { } lastProgress &&
+            (nowUtc - lastProgress).TotalSeconds > Math.Max(1, config.ProgressTimeoutSeconds))
+        {
+            return (
+                WatchdogHealthStatus.TaskStalled,
+                "watchdog_task_stalled",
+                Messages.Format(language, "host.stalled", table, heartbeat.ActiveStage ?? "—",
+                    (long)(nowUtc - lastProgress).TotalSeconds));
+        }
+
+        if (heartbeat.ConfigReloadError is not null)
+        {
+            return (
+                WatchdogHealthStatus.ConfigurationRejected,
+                "watchdog_configuration_rejected",
+                Messages.Format(language, "host.rejected", heartbeat.ConfigVersion ?? "—"));
+        }
+
+        if (heartbeat.RestartRequired)
+        {
+            return (
+                WatchdogHealthStatus.RestartRequired,
+                "watchdog_restart_required",
+                Messages.Format(language, "host.restart", heartbeat.ConfigVersion ?? "—",
+                    heartbeat.RequestedConfigVersion ?? "—"));
         }
 
         if (heartbeat.ConsecutiveFailures > 0)

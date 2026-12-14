@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 
 namespace LetheWake.Host.Web;
 
+internal sealed record TaskSummary(string Text, string? Key = null, string[]? Arguments = null);
+
 public sealed record WebTaskSnapshot(
     string TaskId,
     string Action,
@@ -10,7 +12,14 @@ public sealed record WebTaskSnapshot(
     DateTimeOffset StartedAtUtc,
     DateTimeOffset? FinishedAtUtc,
     string? Summary,
-    string? ErrorMessage);
+    string? ErrorMessage)
+{
+    public string? ConfigVersion { get; init; }
+    public string? CatalogVersion { get; init; }
+    // Summary remains readable by older clients. The key lets each operator use their own language.
+    public string? SummaryKey { get; init; }
+    public string[]? SummaryArgs { get; init; }
+}
 
 /// <summary>
 /// Tracks user-triggered background sync/inspect/heal jobs with real per-task cancellation support.
@@ -20,10 +29,18 @@ public sealed class WebTaskManager : IDisposable
     private readonly ConcurrentDictionary<string, TrackedTask> _tasks = new(StringComparer.Ordinal);
 
     public WebTaskSnapshot Start(string action, string target, Func<CancellationToken, Task<string>> work)
+        => Start(action, target, async ct => new TaskSummary(await work(ct)), null, null);
+
+    internal WebTaskSnapshot Start(string action, string target, Func<CancellationToken, Task<TaskSummary>> work,
+        string? configVersion, string? catalogVersion)
     {
         var id = Guid.NewGuid().ToString("N")[..12];
         var cts = new CancellationTokenSource();
-        var tracked = new TrackedTask(id, action, target, DateTimeOffset.UtcNow, cts);
+        var tracked = new TrackedTask(id, action, target, DateTimeOffset.UtcNow, cts)
+        {
+            ConfigVersion = configVersion,
+            CatalogVersion = catalogVersion
+        };
         _tasks[id] = tracked;
 
         _ = Task.Run(async () =>
@@ -118,10 +135,12 @@ public sealed class WebTaskManager : IDisposable
         public string Action { get; }
         public string Target { get; }
         public DateTimeOffset StartedAtUtc { get; }
+        public string? ConfigVersion { get; init; }
+        public string? CatalogVersion { get; init; }
 
         private string _status = "Running";
         private DateTimeOffset? _finishedAtUtc;
-        private string? _summary;
+        private TaskSummary? _summary;
         private string? _errorMessage;
 
         public bool IsRunning
@@ -146,7 +165,7 @@ public sealed class WebTaskManager : IDisposable
             }
         }
 
-        public void MarkCompleted(string summary)
+        public void MarkCompleted(TaskSummary summary)
         {
             lock (_gate)
             {
@@ -180,7 +199,13 @@ public sealed class WebTaskManager : IDisposable
         {
             lock (_gate)
             {
-                return new WebTaskSnapshot(TaskId, Action, Target, _status, StartedAtUtc, _finishedAtUtc, _summary, _errorMessage);
+                return new WebTaskSnapshot(TaskId, Action, Target, _status, StartedAtUtc, _finishedAtUtc, _summary?.Text, _errorMessage)
+                {
+                    ConfigVersion = ConfigVersion,
+                    CatalogVersion = CatalogVersion,
+                    SummaryKey = _summary?.Key,
+                    SummaryArgs = _summary?.Arguments
+                };
             }
         }
 

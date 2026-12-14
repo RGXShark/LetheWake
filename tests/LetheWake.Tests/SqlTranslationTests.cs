@@ -50,7 +50,8 @@ public sealed class SqlTranslationTests
         Assert.Equal(2, rowIdStmt.Parameters.Count);
 
         var mlogStmt = OracleSqlWriter.WriteSelect(
-            table, new OracleMlogSinceSplit("m0", "MLOG$_WORK_ORDER", ["ORDER_ID"], 42L));
+            table with { Columns = [.. table.Columns, "CREATE_TIME"] },
+            new OracleMlogSinceSplit("m0", "MLOG$_WORK_ORDER", ["ORDER_ID"], 42L));
         Assert.Contains("FROM \"MES\".\"MLOG$_WORK_ORDER\"", mlogStmt.Sql);
         Assert.Contains("WHERE SEQUENCE$$ > :last_seq", mlogStmt.Sql);
         Assert.Single(mlogStmt.Parameters);
@@ -181,7 +182,9 @@ public sealed class SqlTranslationTests
         var stmt = OracleSqlWriter.WriteSelect(
             table, new OracleMlogSinceSplit("m0", "MLOG$_WORK_ORDER", ["ORDER_ID"], 100L, MaxRows: 5000));
 
-        Assert.Contains("WHERE ROWNUM <= :max_rows", stmt.Sql);
+        Assert.Contains("WHERE ROWNUM <= :max_rows + 1", stmt.Sql);
+        Assert.Contains("WHERE lw_pos <= :max_rows", stmt.Sql);
+        Assert.Contains("SEQUENCE$$ = :last_seq + lw_pos", stmt.Sql);
         Assert.Equal(2, stmt.Parameters.Count);
         Assert.Equal(5000, stmt.Parameters[1].Value);
     }

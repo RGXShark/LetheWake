@@ -16,13 +16,13 @@ public sealed class DorisRowEncoderTests
             [1001L, "note,with\ncomma", null, 12.5m],
             RowOperation.Upsert));
         encoder.AppendRow(new RowRecord(
-            [1002L, "bad\x01text\x02here", true, 0m],
+            [1002L, "中文|原文", true, 0m],
             RowOperation.Delete));
 
         var raw = Encoding.UTF8.GetString(encoder.BuildPayload(CompressionKind.None));
         var expected =
             "1001\u0001note,with\ncomma\u0001\\N\u000112.5\u00010\u0002" +
-            "1002\u0001bad text here\u00011\u00010\u00011\u0002";
+            "1002\u0001中文|原文\u00011\u00010\u00011\u0002";
 
         Assert.Equal(expected, raw);
     }
@@ -37,6 +37,20 @@ public sealed class DorisRowEncoderTests
 
         var raw = Encoding.UTF8.GetString(encoder.BuildPayload(CompressionKind.None));
         Assert.Equal("2026-12-11 08:05:09.123456\u00012026-01-09\u00010\u0002", raw);
+    }
+
+    [Fact]
+    public void AppendRow_PreservesEmptyNullWideNumberAndOffsetInstant()
+    {
+        using var encoder = new DorisRowEncoder();
+        var instant = new DateTimeOffset(2026, 12, 11, 7, 0, 1, TimeSpan.FromHours(8));
+        const string number = "12345678901234567890123456789012345678";
+        encoder.AppendRow(new RowRecord(["", null, number, instant]));
+        var raw = Encoding.UTF8.GetString(encoder.DetachRawCopy());
+        Assert.Equal($"\u0001\\N\u0001{number}\u00012026-12-10 23:00:01.000000\u00010\u0002", raw);
+        Assert.Throws<InvalidDataException>(() => encoder.AppendRow(new RowRecord([instant.AddTicks(1)])));
+        Assert.Throws<EncoderFallbackException>(() => encoder.AppendRow(new RowRecord(["\uD800"])));
+        Assert.Equal(0, encoder.WrittenBytes);
     }
 
     [Theory]

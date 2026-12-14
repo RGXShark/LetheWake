@@ -1,0 +1,9 @@
+{
+  "author": "Semevia",
+  "classifications": ["LetheWake", "Conformance"],
+  "identity": "LetheWake.Template.Example.Demo",
+  "name": "LetheWake offline fixture and plugin tests",
+  "shortName": "lethewake-demo",
+  "preferNameDirectory": false,
+  "tags": { "language": "C#", "type": "item" }
+}

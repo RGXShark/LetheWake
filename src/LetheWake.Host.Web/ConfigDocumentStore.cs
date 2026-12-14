@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using LetheWake.Contracts;
+using LetheWake.Core.Diagnostics;
+using LetheWake.Core.Localization;
 using LetheWake.Core.Translation;
 
 namespace LetheWake.Host.Web;
@@ -12,43 +14,45 @@ namespace LetheWake.Host.Web;
 /// </summary>
 public sealed partial class ConfigDocumentStore
 {
-    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly string? _configFilePath;
-    private LetheWakeConfig _current;
+    private HostConfiguration _current;
+    private IStateStore? _state;
+
+    internal void BindState(IStateStore state) => _state = state;
 
     public ConfigDocumentStore(LetheWakeConfig initialConfig, string? configFilePath = null)
     {
-        _current = initialConfig;
+        _current = new HostConfiguration(initialConfig);
         _configFilePath = string.IsNullOrWhiteSpace(configFilePath) ? null : Path.GetFullPath(configFilePath);
     }
 
-    public LetheWakeConfig Current
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _current;
-            }
-        }
-    }
+    public HostConfiguration Snapshot => Volatile.Read(ref _current);
+    public LetheWakeConfig Current => Snapshot.Config;
 
     public bool IsWritable => _configFilePath is not null;
     public string? ConfigFilePath => _configFilePath;
 
     public object BuildSanitizedSnapshot()
     {
-        var cfg = Current;
+        var snapshot = Snapshot;
+        var cfg = snapshot.Config;
         return new
         {
+            configVersion = snapshot.Version,
+            formatVersion = cfg.DocumentV2 is null ? 1 : 2,
             cfg.ProjectName,
+            cfg.Limits,
             cfg.Language,
             cfg.StateDbPath,
             ConfigFilePath = _configFilePath,
             CanEditTables = IsWritable,
-            Sources = cfg.Sources.Select(kv => new
+            Sources = cfg.DocumentV2 is not null
+                ? (object)cfg.Connections.Values.Where(c => c.Role == "source").Select(c => new { c.Name, Kind = c.ProviderId })
+                : cfg.Sources.Select(kv => new
             {
                 Name = kv.Key,
+                kv.Value.InstanceId,
                 Kind = kv.Value.Kind.ToString(),
                 AuthMode = !string.IsNullOrWhiteSpace(kv.Value.ConnectionStringEnv)
                     ? $"ENV:{kv.Value.ConnectionStringEnv}"
@@ -59,8 +63,10 @@ public sealed partial class ConfigDocumentStore
                 kv.Value.FetchSizeBytes,
                 kv.Value.CommandTimeoutSeconds
             }).ToList(),
-            Doris = new
+            Doris = cfg.DocumentV2 is not null && !cfg.Connections.Values.Any(c => c.ProviderId == "lethewake.doris")
+                ? null : new
             {
+                cfg.Doris.ClusterId,
                 cfg.Doris.FeHttpEndpoints,
                 cfg.Doris.BeHttpEndpoints,
                 cfg.Doris.DirectToBe,
@@ -88,6 +94,8 @@ public sealed partial class ConfigDocumentStore
             {
                 cfg.Watchdog.HeartbeatFilePath,
                 cfg.Watchdog.WatchdogStateFilePath,
+                cfg.Watchdog.HeartbeatIntervalSeconds,
+                cfg.Watchdog.ProgressTimeoutSeconds,
                 cfg.Watchdog.StaleThresholdSeconds,
                 cfg.Watchdog.RepeatAlertIntervalSeconds,
                 cfg.Watchdog.CheckProcessAlive,
@@ -99,128 +107,129 @@ public sealed partial class ConfigDocumentStore
         };
     }
 
-    public async Task<TableSyncConfig> UpsertTableAsync(TableSyncConfig incoming, string? originalName, CancellationToken ct)
+    public Task<TableSyncConfig> UpsertTableAsync(TableSyncConfig incoming, string? originalName, CancellationToken ct)
     {
         ValidateTable(incoming);
-
-        LetheWakeConfig next;
-        lock (_gate)
+        return WriteAsync(current =>
         {
-            if (!_current.Sources.ContainsKey(incoming.SourceName))
+            var tables = current.Tables.ToList();
+            int index = CheckName(tables.Select(t => t.Name), incoming.Name, originalName, current.Language);
+            var saved = incoming;
+            if (index >= 0)
             {
-                throw new ArgumentException($"Source '{incoming.SourceName}' does not exist in configuration.");
-            }
-
-            var updatedTables = _current.Tables.ToList();
-            var matchKey = string.IsNullOrWhiteSpace(originalName) ? incoming.Name : originalName;
-            var existingIdx = updatedTables.FindIndex(t => t.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase));
-
-            if (existingIdx >= 0)
-            {
-                // Guard against renaming onto another existing table's name.
-                if (!incoming.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase) &&
-                    updatedTables.Any(t => t.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    throw new ArgumentException($"Another table named '{incoming.Name}' already exists.");
-                }
-
-                updatedTables[existingIdx] = incoming;
+                var old = tables[index];
+                // Legacy pipelines default their ID to the old logical name. Freeze that ID on rename.
+                saved = incoming with { PipelineId = string.IsNullOrWhiteSpace(old.PipelineId) ? old.Name : old.PipelineId };
+                tables[index] = saved;
             }
             else
             {
-                if (updatedTables.Any(t => t.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    throw new ArgumentException($"Table '{incoming.Name}' already exists.");
-                }
-
-                updatedTables.Add(incoming);
+                saved = incoming with { PipelineId = incoming.PipelineId ?? Guid.NewGuid().ToString("N") };
+                tables.Add(saved);
             }
 
-            next = _current with { Tables = updatedTables };
-            _current = next;
-        }
-
-        await PersistIfConfiguredAsync(next, ct);
-        return incoming;
-    }
-
-    public async Task<bool> DeleteTableAsync(string name, CancellationToken ct)
-    {
-        LetheWakeConfig? next = null;
-        lock (_gate)
-        {
-            var updatedTables = _current.Tables.ToList();
-            var removed = updatedTables.RemoveAll(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (removed == 0)
+            var linked = current.WideTables;
+            if (index >= 0 && originalName != saved.Name)
             {
-                return false;
+                linked = linked.Select(w => w with
+                {
+                    UpstreamTables = w.UpstreamTables.Select(name =>
+                        string.Equals(name, originalName, StringComparison.OrdinalIgnoreCase) ? saved.Name : name).ToList()
+                }).ToList();
             }
 
-            next = _current with { Tables = updatedTables };
-            _current = next;
-        }
-
-        await PersistIfConfiguredAsync(next, ct);
-        return true;
+            return (current with { Tables = tables, WideTables = linked }, saved);
+        }, ct);
     }
 
-    public async Task<WideTableConfig> UpsertWideTableAsync(WideTableConfig incoming, string? originalName, CancellationToken ct)
+    public Task<bool> DeleteTableAsync(string name, CancellationToken ct) =>
+        WriteAsync(current =>
+        {
+            var tables = current.Tables.ToList();
+            var deleted = tables.RemoveAll(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) > 0;
+            return (deleted ? current with { Tables = tables } : current, deleted);
+        }, ct);
+
+    public Task<WideTableConfig> UpsertWideTableAsync(WideTableConfig incoming, string? originalName, CancellationToken ct)
     {
         ValidateWideTable(incoming);
-
-        LetheWakeConfig next;
-        lock (_gate)
+        return WriteAsync(current =>
         {
-            var updated = _current.WideTables.ToList();
-            var matchKey = string.IsNullOrWhiteSpace(originalName) ? incoming.Name : originalName;
-            var existingIdx = updated.FindIndex(w => w.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase));
-
-            if (existingIdx >= 0)
+            var wideTables = current.WideTables.ToList();
+            int index = CheckName(wideTables.Select(w => w.Name), incoming.Name, originalName, current.Language);
+            if (index >= 0)
             {
-                if (!incoming.Name.Equals(matchKey, StringComparison.OrdinalIgnoreCase) &&
-                    updated.Any(w => w.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    throw new ArgumentException($"Another wide table named '{incoming.Name}' already exists.");
-                }
-
-                updated[existingIdx] = incoming;
+                wideTables[index] = incoming;
             }
             else
             {
-                if (updated.Any(w => w.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    throw new ArgumentException($"Wide table '{incoming.Name}' already exists.");
-                }
-
-                updated.Add(incoming);
+                wideTables.Add(incoming);
             }
 
-            next = _current with { WideTables = updated };
-            _current = next;
-        }
-
-        await PersistIfConfiguredAsync(next, ct);
-        return incoming;
+            return (current with { WideTables = wideTables }, incoming);
+        }, ct);
     }
 
-    public async Task<bool> DeleteWideTableAsync(string name, CancellationToken ct)
-    {
-        LetheWakeConfig? next = null;
-        lock (_gate)
+    public Task<bool> DeleteWideTableAsync(string name, CancellationToken ct) =>
+        WriteAsync(current =>
         {
-            var updated = _current.WideTables.ToList();
-            var removed = updated.RemoveAll(w => w.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (removed == 0)
-            {
-                return false;
-            }
+            var wideTables = current.WideTables.ToList();
+            var deleted = wideTables.RemoveAll(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) > 0;
+            return (deleted ? current with { WideTables = wideTables } : current, deleted);
+        }, ct);
 
-            next = _current with { WideTables = updated };
-            _current = next;
+    private static int CheckName(IEnumerable<string> names, string name, string? originalName, string? language)
+    {
+        var list = names.ToList();
+        int index = originalName is null ? -1 : list.FindIndex(n => n.Equals(originalName, StringComparison.OrdinalIgnoreCase));
+        if (originalName is not null && index < 0)
+        {
+            throw new ArgumentException(Messages.Get(Messages.Resolve(null, language), "web.ui.notFound"));
         }
 
-        await PersistIfConfiguredAsync(next, ct);
-        return true;
+        int existing = list.FindIndex(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (existing >= 0 && existing != index)
+        {
+            throw new ArgumentException(Messages.Get(Messages.Resolve(null, language), "web.editor.duplicate"));
+        }
+
+        return index;
+    }
+
+    private async Task<T> WriteAsync<T>(Func<LetheWakeConfig, (LetheWakeConfig Next, T Result)> update,
+        CancellationToken ct, string? expectedVersion = null)
+    {
+        // Serialize the entire read/modify/persist/publish sequence. Readers keep seeing the
+        // previous snapshot up to the atomic file move, including when an I/O error occurs.
+        await _writer.WaitAsync(ct);
+        try
+        {
+            var current = Snapshot;
+            if (current.Config.DocumentV2 is not null && expectedVersion is null)
+            {
+                throw new InvalidOperationException("config_v2_required");
+            }
+            if (expectedVersion is not null && current.Version != expectedVersion)
+            {
+                throw new InvalidOperationException("config_version_conflict");
+            }
+            var (next, result) = update(current.Config);
+            if (ReferenceEquals(current.Config, next))
+            {
+                return result;
+            }
+
+            var candidate = new HostConfiguration(next);
+            candidate.Validate();
+            await using var guard = await ConfigChangeGuard.AcquireAsync(_state, current.Config, next, ct);
+            await PersistIfConfiguredAsync(current, next, ct);
+            Volatile.Write(ref _current, candidate);
+            return result;
+        }
+        finally
+        {
+            _writer.Release();
+        }
     }
 
     private static void ValidateWideTable(WideTableConfig wt)
@@ -304,31 +313,39 @@ public sealed partial class ConfigDocumentStore
         }
     }
 
-    private async Task PersistIfConfiguredAsync(LetheWakeConfig config, CancellationToken ct)
+    private async Task PersistIfConfiguredAsync(HostConfiguration current, LetheWakeConfig config, CancellationToken ct)
     {
         if (_configFilePath is null)
         {
             return;
         }
 
-        var json = JsonSerializer.Serialize(config, LetheWakeWebApp.WriteJsonOptions);
+        // Other web processes sharing a config use the same persistent lock. Refuse
+        // stale writes instead of silently overwriting a newer on-disk configuration.
+        await using var writeLock = new FileStream(_configFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        if (File.Exists(_configFilePath))
+        {
+            var disk = await HostConfiguration.ReadAsync(_configFilePath, ct);
+            if (disk.Version != current.Version)
+            {
+                throw new InvalidOperationException(Messages.Get(Messages.Resolve(null, config.Language), "host.conflict"));
+            }
+        }
+
+        var json = config.DocumentV2?.ToJsonString(LetheWakeWebApp.WriteJsonOptions)
+            ?? JsonSerializer.Serialize(config, LetheWakeWebApp.WriteJsonOptions);
         var tmpPath = $"{_configFilePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
             await File.WriteAllTextAsync(tmpPath, json, Encoding.UTF8, ct);
+            ct.ThrowIfCancellationRequested();
             File.Move(tmpPath, _configFilePath, overwrite: true);
         }
         finally
         {
             if (File.Exists(tmpPath))
             {
-                try
-                {
-                    File.Delete(tmpPath);
-                }
-                catch
-                {
-                }
+                File.Delete(tmpPath);
             }
         }
     }

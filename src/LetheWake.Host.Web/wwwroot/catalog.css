@@ -1,0 +1,227 @@
+.catalog-bar {
+  display: flex;
+  align-items: center;
+  gap: clamp(16px, 4vw, 48px);
+  padding: 4px var(--pad);
+  min-height: 58px;
+}
+
+.catalog-bar .tools {
+  margin-left: auto;
+}
+
+.catalog-bar .back {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.catalog-demo {
+  background: var(--field);
+  border-block: 1px solid var(--line);
+}
+
+.catalog-switch {
+  display: flex;
+  gap: 24px;
+  padding: 9px var(--pad) 0;
+}
+
+.catalog-switch button {
+  min-height: 36px;
+  color: var(--sub);
+  font-size: 13px;
+  border-bottom: 1px solid transparent;
+}
+
+.catalog-switch button:is([aria-pressed='true'], :hover) {
+  border-bottom-color: var(--ink);
+  color: var(--ink);
+}
+
+.catalog-demo .wide-scene {
+  padding: 12px var(--pad) 32px;
+  margin: 0;
+}
+
+.catalog-inputs {
+  display: grid;
+  grid-template-rows: repeat(2, 1fr);
+  min-width: 0;
+}
+
+.catalog-demo .wide-scene .catalog-inputs > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 22px 8% 22px 0;
+}
+
+.catalog-demo .dates button {
+  padding-block: 0;
+}
+
+.catalog-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  color: var(--sub);
+}
+
+.catalog-filter input {
+  min-width: 0;
+  width: 210px;
+}
+
+.catalog-group {
+  margin-block: 24px 32px;
+}
+
+.catalog-group h3 {
+  font-size: 14px;
+  margin-bottom: 12px;
+  color: var(--sub);
+}
+
+.catalog-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  border-top: 1px solid var(--line);
+}
+
+.catalog-item {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 15px 14px 15px 4px;
+  min-height: 74px;
+  border-bottom: 1px solid var(--fine);
+}
+
+.catalog-art {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.catalog-item[data-symbol='wordmark'] {
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(100px, 188px) minmax(0, 1fr) auto;
+  gap: 24px;
+}
+
+.catalog-wordmark {
+  width: 100%;
+  max-width: 173px;
+  color: var(--ink);
+}
+
+.catalog-label {
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.catalog-label .mono {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+.catalog-item > .icon {
+  color: var(--muted);
+}
+
+.catalog-item:is(:hover, :focus-visible) {
+  background: var(--tint);
+}
+
+.catalog-item:is(:hover, :focus-visible) > .icon {
+  color: var(--ink);
+}
+
+.catalog-item:is([data-symbol='status-ok'], [data-symbol='day-ok']) .catalog-art {
+  color: var(--ok);
+}
+
+.catalog-item:is([data-symbol='status-fail'], [data-symbol='day-fail']) .catalog-art {
+  color: var(--signal);
+}
+
+.catalog-item:is([data-symbol='status-warn'], [data-symbol='status-review'], [data-symbol='day-review'])
+  .catalog-art {
+  color: var(--warn);
+}
+
+.catalog-item:is([data-symbol='status-idle'], [data-symbol='day-unknown']) .catalog-art {
+  color: var(--muted);
+}
+
+@container (max-width: 620px) {
+  .catalog-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .catalog-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: start;
+    padding: 14px 10px;
+  }
+
+  .catalog-art {
+    justify-content: start;
+  }
+
+  .catalog-label {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .catalog-item[data-symbol='wordmark'] {
+    grid-template-columns: minmax(100px, 1fr) auto;
+    gap: 10px;
+  }
+
+  .catalog-item[data-symbol='wordmark'] .catalog-label {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 12px;
+    align-items: baseline;
+  }
+
+  .catalog-demo .wide-scene {
+    grid-template-columns: 36% 17% 47%;
+  }
+
+  .catalog-demo .dates .day-label {
+    text-align: center;
+    gap: 4px;
+  }
+
+  .catalog-demo .dates .day-state {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 540px) {
+  .catalog-bar {
+    flex-wrap: wrap;
+    gap: 0 10px;
+  }
+
+  .catalog-bar .back {
+    order: 3;
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@media (pointer: coarse) {
+  .catalog-switch button {
+    min-height: 44px;
+  }
+}

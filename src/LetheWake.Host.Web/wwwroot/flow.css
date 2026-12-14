@@ -1,0 +1,162 @@
+/* Setup, run feedback and contextual help share the console's column edges. */
+.setup {
+  padding-block: clamp(28px, 7vw, 90px);
+}
+.setup > h1 {
+  font-size: clamp(22px, 3.5vw, 34px);
+  font-weight: 500;
+  letter-spacing: -.025em;
+}
+.setup > p, .setup-stage p {
+  font-size: 14px;
+  color: var(--sub);
+  margin: 10px 0 20px;
+  overflow-wrap: anywhere;
+}
+.setup ol {
+  margin: 36px 0 0;
+  padding: 0;
+  display: grid;
+  list-style: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-block: 1px solid var(--line);
+}
+.setup-stage {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  padding: 28px clamp(16px, 3vw, 42px);
+  color: var(--muted);
+}
+.setup-stage:first-child {
+  padding-left: 0;
+}
+.setup-stage + .setup-stage {
+  border-left: 1px solid var(--line);
+}
+.setup-stage[aria-current] {
+  color: var(--ink);
+  box-shadow: inset 0 1px var(--ink);
+}
+.setup-stage[aria-current] .mono {
+  color: var(--signal);
+}
+.setup-stage p {
+  margin-block: 14px 26px;
+  max-width: 100%;
+}
+.step-title {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+.step-title strong {
+  font-size: 16px;
+  font-weight: 500;
+}
+.step-title .mono {
+  font-size: 13px;
+}
+.setup-stage button {
+  margin-top: auto;
+}
+.result-strip, .init-help {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  border-bottom: 1px solid var(--line);
+  padding: 7px var(--pad);
+  background: var(--tint);
+}
+.result-strip strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.result-strip .text-link, .result-strip strong {
+  flex-shrink: 0;
+}
+.result-strip span, .init-help span {
+  margin-right: auto;
+}
+.result-strip.ok strong {
+  color: var(--ok);
+}
+.init-help {
+  margin: 14px 0;
+  padding: 8px 14px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  border-left: 2px solid var(--wire);
+  border-bottom: none;
+}
+.health-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+#details .wide-scene > .branches {
+  /* The SVG's square viewBox otherwise forces a single upstream to occupy hundreds of pixels. */
+  contain: size;
+  min-height: 0;
+  align-self: stretch;
+}
+#details .badge.review, .list-row .badge.review {
+  color: var(--warn);
+}
+.technical {
+  font-size: 12px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+}
+.technical summary {
+  cursor: pointer;
+  padding-block: 7px;
+  width: fit-content;
+}
+.technical summary:hover {
+  color: var(--ink);
+}
+.technical code {
+  white-space: normal;
+  user-select: all;
+}
+#toast-container {
+  top: auto;
+  bottom: max(18px, env(safe-area-inset-bottom));
+}
+@container (max-width: 660px) {
+  .setup ol {
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 22px;
+  }
+  .setup-stage {
+    padding: 18px 0;
+  }
+  .setup-stage + .setup-stage {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .setup-stage p {
+    margin-block: 6px 0;
+  }
+  .setup-stage button {
+    margin-top: 12px;
+  }
+  .result-strip {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+  .result-strip span {
+    flex-basis: 100%;
+    order: 2;
+    padding-bottom: 6px;
+  }
+  .result-strip strong {
+    margin-right: auto;
+  }
+}

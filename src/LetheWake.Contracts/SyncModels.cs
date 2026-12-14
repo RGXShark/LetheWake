@@ -1,3 +1,7 @@
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using LetheWake.Contracts.Plugins.V1;
+
 namespace LetheWake.Contracts;
 
 public enum SourceKind
@@ -42,7 +46,10 @@ public enum WatchdogHealthStatus
     DaemonCrashed,
     ProcessExited,
     HeartbeatStale,
-    ConsecutiveFailures
+    ConsecutiveFailures,
+    TaskStalled,
+    ConfigurationRejected,
+    RestartRequired
 }
 
 public enum WideTableKind
@@ -132,6 +139,11 @@ public sealed record PreviewLimitSplit(
 
 public sealed record LetheWakeConfig
 {
+    [JsonIgnore]
+    public JsonObject? DocumentV2 { get; init; }
+    [JsonIgnore]
+    public Dictionary<string, PluginConnection> Connections { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public ResourceLimits Limits { get; init; } = new();
     public string ProjectName { get; init; } = "lethewake";
     /// <summary>
     /// Optional UI/CLI display language (e.g. "zh-CN", "en-US"). Falls back to LETHEWAKE_LANG or OS culture.
@@ -154,6 +166,7 @@ public sealed record LetheWakeConfig
 
 public sealed record SourceConnectionConfig
 {
+    public string? InstanceId { get; init; }
     public SourceKind Kind { get; init; } = SourceKind.Oracle;
     public string ConnectionString { get; init; } = string.Empty;
     /// <summary>
@@ -166,6 +179,8 @@ public sealed record SourceConnectionConfig
 
 public sealed record DorisSinkConfig
 {
+    public string? ClusterId { get; init; }
+    public bool ReadStreamLoadHistory { get; init; }
     public string FeHttpEndpoints { get; init; } = "http://127.0.0.1:8030";
     public string? BeHttpEndpoints { get; init; }
     public bool DirectToBe { get; init; }
@@ -183,6 +198,20 @@ public sealed record DorisSinkConfig
 
 public sealed record TableSyncConfig
 {
+    [JsonIgnore]
+    public string? TargetName { get; init; }
+    [JsonIgnore]
+    public string? StrategyId { get; init; }
+    [JsonIgnore]
+    public List<TransformSpec> Transforms { get; init; } = [];
+    public string? PipelineId { get; init; }
+    public InitializationMode Initialization { get; init; } = InitializationMode.RequireFull;
+    public DateTimeOffset? InitialTime { get; init; }
+    public long? InitialSequence { get; init; }
+    public string? LegacyMappingHash { get; init; }
+    public bool DedicatedOracleMlog { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public TableSchema? ResolvedSchema { get; init; }
     public string Name { get; init; } = string.Empty;
     public string SourceName { get; init; } = string.Empty;
     public string? SourceSchema { get; init; }
@@ -251,8 +280,11 @@ public sealed record WideTableConfig
 
 public sealed record InspectionConfig
 {
+    public DateOnly? ColdStartDay { get; init; }
+    public int ColdDaysPerRun { get; init; } = 1;
     public int HotWindowDays { get; init; } = 7;
-    public bool AutoHealOnMismatch { get; init; } = true;
+    // Keep partition replacement opt-in for new installations.
+    public bool AutoHealOnMismatch { get; init; }
     public bool RefreshMvAfterHeal { get; init; } = true;
 }
 
@@ -280,6 +312,8 @@ public sealed record WatchdogConfig
     public string? HeartbeatFilePath { get; init; }
     public string? WatchdogStateFilePath { get; init; }
     public int StaleThresholdSeconds { get; init; } = 300;
+    public int HeartbeatIntervalSeconds { get; init; } = 10;
+    public int ProgressTimeoutSeconds { get; init; } = 600;
     public int RepeatAlertIntervalSeconds { get; init; } = 600;
     public bool CheckProcessAlive { get; init; } = true;
     public bool NotifyOnRecovery { get; init; } = true;
@@ -297,7 +331,17 @@ public sealed record SyncWatermark(
     DateTimeOffset? LastUpdateTime,
     long? LastSequence,
     DateTimeOffset UpdatedAtUtc,
-    string? SchemaFingerprint = null);
+    string? SchemaFingerprint = null,
+    long? AcknowledgeAfterSequence = null,
+    DateTimeOffset? InitialFloor = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Position { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PreviousPosition { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutputFingerprint { get; init; }
+}
 
 public sealed record StoredWatermarkEntry(
     string ProjectName,
@@ -318,10 +362,26 @@ public sealed record PreviewReport(
 public sealed record StreamLoadResult(
     string Label,
     string Status,
-    long LoadedRows,
-    long FilteredRows,
+    long? LoadedRows,
+    long? FilteredRows,
     long LoadBytes,
-    string? Message);
+    string? Message,
+    LoadState? Confirmation = null,
+    string? ExistingJobStatus = null,
+    string? ConfirmedBy = null,
+    long? TotalRows = null,
+    long? UnselectedRows = null,
+    string? TargetTable = null)
+{
+    // A status-only lookup cannot tell whether zero rows or an unknown number were loaded.
+    public LoadState State => Confirmation ?? Status.ToUpperInvariant() switch
+    {
+        "SUCCESS" => LoadState.Visible,
+        "FAIL" or "ABORTED" => LoadState.Failed,
+        "PUBLISH TIMEOUT" => LoadState.Committed,
+        _ => LoadState.Pending
+    };
+}
 
 public sealed record PartitionFingerprint(
     DateOnly PartitionDay,
@@ -349,7 +409,13 @@ public sealed record SyncRunReport(
     int BatchesSent,
     long BytesSent,
     bool Succeeded,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null)
+{
+    public long RowsSkippedByTransform { get; init; }
+    public long RowsEmitted { get; init; } = RowsLoaded;
+    public long RowsVerified => RowsLoaded;
+    public string? DecisionDigest { get; init; }
+}
 
 public sealed record InspectionReport(
     string TableName,
@@ -359,7 +425,11 @@ public sealed record InspectionReport(
     IReadOnlyList<PartitionDiff> Mismatches,
     IReadOnlyList<DateOnly> HealedPartitions,
     bool Succeeded,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    bool Skipped = false,
+    IReadOnlyList<DateOnly>? VerifiedPartitions = null,
+    bool IsCold = false,
+    InspectionReport? ColdReport = null);
 
 public sealed record AlertNotification(
     string Severity,
@@ -381,7 +451,19 @@ public sealed record DaemonHeartbeat(
     long CycleCount,
     int ConsecutiveFailures,
     string? LastError,
-    int IntervalSeconds);
+    int IntervalSeconds,
+    string? ConfigVersion = null,
+    string? ConfigReloadError = null,
+    bool RestartRequired = false,
+    string? ActiveTable = null,
+    string? ActiveStage = null,
+    DateTimeOffset? LastProgressUtc = null,
+    long ProgressRows = 0,
+    IReadOnlyList<DaemonTableProgress>? ProgressByTable = null,
+    string? RequestedConfigVersion = null)
+{
+    public string? CatalogVersion { get; init; }
+}
 
 /// <summary>
 /// Persistent state owned exclusively by the independent watchdog process to drive repeat-alert cadence and recovery detection.

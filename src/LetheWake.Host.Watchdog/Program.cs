@@ -18,6 +18,50 @@ internal static class Program
         Converters = { new JsonStringEnumConverter() }
     };
 
+    // Never bind connection, pipeline or plugin options here. A new provider (or an
+    // invalid pipeline) must not prevent the independent monitor from reporting it.
+    private sealed record MonitorSettings
+    {
+        public int FormatVersion { get; init; } = 1;
+        public string ProjectName { get; init; } = "lethewake";
+        public string? Language { get; init; }
+        public string StateDbPath { get; init; } = "lethewake.state.db";
+        public LoggingConfig Logging { get; init; } = new();
+        public AlertConfig Alerts { get; init; } = new();
+        public WatchdogConfig Watchdog { get; init; } = new();
+    }
+
+    private static async Task<LetheWakeConfig> ReadMonitorSettingsAsync(string path, CancellationToken ct)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
+        var settings = await JsonSerializer.DeserializeAsync<MonitorSettings>(stream, s_jsonOptions, ct);
+        if (settings is null || settings.FormatVersion is not (1 or 2) ||
+            string.IsNullOrWhiteSpace(settings.ProjectName) || string.IsNullOrWhiteSpace(settings.StateDbPath) ||
+            settings.Logging is null || settings.Alerts is null || settings.Watchdog is null ||
+            settings.Watchdog.HeartbeatIntervalSeconds <= 0 || settings.Watchdog.ProgressTimeoutSeconds <= 0)
+        {
+            throw new InvalidDataException("monitor_settings_invalid");
+        }
+
+        var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        string? Resolve(string? value) => settings.FormatVersion == 2 && !string.IsNullOrWhiteSpace(value)
+            ? Path.GetFullPath(value, folder) : value;
+        return new LetheWakeConfig
+        {
+            ProjectName = settings.ProjectName,
+            Language = settings.Language,
+            StateDbPath = Resolve(settings.StateDbPath)!,
+            Logging = settings.Logging with { LogDirectory = Resolve(settings.Logging.LogDirectory) },
+            Alerts = settings.Alerts,
+            Watchdog = settings.Watchdog with
+            {
+                HeartbeatFilePath = Resolve(settings.Watchdog.HeartbeatFilePath),
+                WatchdogStateFilePath = Resolve(settings.Watchdog.WatchdogStateFilePath)
+            }
+        };
+    }
+
     public static async Task<int> Main(string[] args)
     {
         var cliLang = GetOption(args, "--lang");
@@ -41,9 +85,7 @@ internal static class Program
         LetheWakeConfig config;
         try
         {
-            var configJson = await File.ReadAllTextAsync(configPath);
-            config = JsonSerializer.Deserialize<LetheWakeConfig>(configJson, s_jsonOptions)
-                ?? throw new InvalidOperationException(Messages.Get(lang, "cli.config_invalid"));
+            config = await ReadMonitorSettingsAsync(configPath, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -69,7 +111,7 @@ internal static class Program
             return command switch
             {
                 "check" => await RunCheckOnceAsync(lang, config, notifier, httpClient, logger, cts.Token),
-                "daemon" => await RunDaemonAsync(lang, config, notifier, httpClient, logger, GetIntOption(args, "--interval-seconds", 60), cts.Token),
+                "daemon" => await RunDaemonAsync(lang, configPath, config, notifier, httpClient, logger, GetIntOption(args, "--interval-seconds", 60), cts.Token),
                 "notify-crash" => await RunNotifyCrashAsync(
                     lang,
                     config,
@@ -106,12 +148,12 @@ internal static class Program
         var heartbeatPath = HeartbeatFileStore.ResolveHeartbeatPath(config);
         var statePath = HeartbeatFileStore.ResolveWatchdogStatePath(config);
 
-        var heartbeatStore = new HeartbeatFileStore(heartbeatPath);
+        var heartbeatStore = new HeartbeatFileStore(heartbeatPath, logger);
         var heartbeat = await heartbeatStore.TryReadAsync(ct);
-        var previousState = await HeartbeatFileStore.ReadMonitorStateAsync(statePath, ct);
+        var previousState = await HeartbeatFileStore.ReadMonitorStateAsync(statePath, ct, logger);
 
         var nowUtc = DateTimeOffset.UtcNow;
-        var evaluation = WatchdogEvaluator.Evaluate(heartbeat, config.Watchdog, previousState, nowUtc);
+        var evaluation = WatchdogEvaluator.Evaluate(heartbeat, config.Watchdog, previousState, nowUtc, language: lang);
         var stateToPersist = evaluation.NextState;
 
         if (evaluation.Status == WatchdogHealthStatus.Healthy)
@@ -148,7 +190,7 @@ internal static class Program
                 await TryPingDeadMansSwitchAsync(config, httpClient, logger, ct);
             }
 
-            await HeartbeatFileStore.WriteMonitorStateAsync(statePath, stateToPersist, ct);
+            await HeartbeatFileStore.WriteMonitorStateAsync(statePath, stateToPersist, ct, logger);
             return 0;
         }
 
@@ -185,12 +227,13 @@ internal static class Program
         Console.Error.WriteLine(alertLine);
         logger.Error(alertLine);
 
-        await HeartbeatFileStore.WriteMonitorStateAsync(statePath, stateToPersist, ct);
+        await HeartbeatFileStore.WriteMonitorStateAsync(statePath, stateToPersist, ct, logger);
         return 1;
     }
 
     private static async Task<int> RunDaemonAsync(
         AppLanguage lang,
+        string configPath,
         LetheWakeConfig config,
         IAlertNotifier notifier,
         HttpClient httpClient,
@@ -209,9 +252,24 @@ internal static class Program
         Console.WriteLine(startMsg);
         logger.Info(startMsg);
 
+        var active = new HostConfiguration(config);
         while (!ct.IsCancellationRequested)
         {
-            await RunCheckOnceAsync(lang, config, notifier, httpClient, logger, ct);
+            // The watchdog stays independent of all database adapters, even on configuration reload.
+            try
+            {
+                var candidate = new HostConfiguration(await ReadMonitorSettingsAsync(configPath, ct));
+                if (!active.RequiresRestart(candidate))
+                {
+                    active = candidate;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.Error("watchdog_configuration_rejected", ex);
+            }
+
+            await RunCheckOnceAsync(lang, active.Config, notifier, httpClient, logger, ct);
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(effectiveInterval), ct);

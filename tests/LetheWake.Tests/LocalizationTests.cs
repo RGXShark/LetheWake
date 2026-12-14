@@ -11,6 +11,15 @@ namespace LetheWake.Tests;
 public sealed class LocalizationTests
 {
     [Fact]
+    public void RecoveryHintsRetainReceiptDetailsAndMachineCodes()
+    {
+        const string detail = "load_count_unverified: batch_1, expected=2";
+        Assert.StartsWith("行数未核实", Messages.ExplainFailure(AppLanguage.ZhCn, detail));
+        Assert.EndsWith(detail, Messages.ExplainFailure(AppLanguage.EnUs, detail));
+        Assert.Equal("driver diagnostic", Messages.ExplainFailure(AppLanguage.ZhCn, "driver diagnostic"));
+    }
+
+    [Fact]
     public void Catalogs_ZhCnAndEnUs_HaveExactKeyParityAndNonEmptyValues()
     {
         var zh = Messages.GetCatalog(AppLanguage.ZhCn);

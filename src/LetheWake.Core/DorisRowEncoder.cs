@@ -12,14 +12,17 @@ namespace LetheWake.Core;
 /// separators (0x01 column separator, 0x02 line delimiter) to avoid CSV quoting conflicts with
 /// commas and newlines commonly present in MES/OA text fields.
 /// </summary>
-public sealed class DorisRowEncoder : IDisposable
+public sealed class DorisRowEncoder : IDisposable, LetheWake.Contracts.Plugins.V1.IBatchEncoder
 {
+    LetheWake.Contracts.Plugins.V1.IEncodedBatch LetheWake.Contracts.Plugins.V1.IBatchEncoder.Detach() => DetachPooledRaw();
+
     public const byte ColumnSeparator = 0x01;
     public const byte LineDelimiter = 0x02;
 
     private static readonly byte[] s_nullToken = [(byte)'\\', (byte)'N'];
     private static readonly byte[] s_trueToken = [(byte)'1'];
     private static readonly byte[] s_falseToken = [(byte)'0'];
+    private static readonly UTF8Encoding s_utf8 = new(false, throwOnInvalidBytes: true);
 
     private byte[]? _buffer;
     private int _written;
@@ -46,21 +49,30 @@ public sealed class DorisRowEncoder : IDisposable
 
     public void AppendRow(RowRecord row)
     {
-        var values = row.Values;
-        for (var i = 0; i < values.Length; i++)
+        var start = _written;
+        try
         {
-            if (i > 0)
+            var values = row.Values;
+            for (var i = 0; i < values.Length; i++)
             {
-                WriteByte(ColumnSeparator);
+                if (i > 0)
+                {
+                    WriteByte(ColumnSeparator);
+                }
+
+                WriteValue(values[i]);
             }
 
-            WriteValue(values[i]);
+            // Last input field is consumed by the MERGE delete condition.
+            WriteByte(ColumnSeparator);
+            WriteByte(row.Operation == RowOperation.Delete ? (byte)'1' : (byte)'0');
+            WriteByte(LineDelimiter);
         }
-
-        // Trailing __DORIS_DELETE_SIGN__ column (0 = upsert, 1 = delete)
-        WriteByte(ColumnSeparator);
-        WriteByte(row.Operation == RowOperation.Delete ? (byte)'1' : (byte)'0');
-        WriteByte(LineDelimiter);
+        catch
+        {
+            _written = start;
+            throw;
+        }
     }
 
     /// <summary>
@@ -183,7 +195,7 @@ public sealed class DorisRowEncoder : IDisposable
                 return;
 
             case string text:
-                WriteSanitizedUtf8(text);
+                WriteText(text);
                 return;
 
             case bool flag:
@@ -223,7 +235,7 @@ public sealed class DorisRowEncoder : IDisposable
                 return;
 
             case DateTimeOffset dto:
-                WriteDateTimeUtf8(dto.DateTime);
+                WriteDateTimeUtf8(dto.UtcDateTime);
                 return;
 
             case DateOnly date:
@@ -239,7 +251,7 @@ public sealed class DorisRowEncoder : IDisposable
                 return;
 
             default:
-                WriteSanitizedUtf8(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty);
+                WriteText(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty);
                 return;
         }
     }
@@ -249,6 +261,11 @@ public sealed class DorisRowEncoder : IDisposable
     /// </summary>
     private void WriteDateTimeUtf8(DateTime dt)
     {
+        if (dt.Ticks % 10 != 0)
+        {
+            throw new InvalidDataException("timestamp_precision_exceeded");
+        }
+
         var span = GetSpan(26);
         WriteFourDigits(span, 0, dt.Year);
         span[4] = (byte)'-';
@@ -306,27 +323,22 @@ public sealed class DorisRowEncoder : IDisposable
         span[offset + 5] = (byte)('0' + (value % 10));
     }
 
-    private void WriteSanitizedUtf8(string text)
+    private void WriteText(string text)
     {
         if (text.Length == 0)
         {
             return;
         }
 
-        var maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-        var span = GetSpan(maxBytes);
-        var written = Encoding.UTF8.GetBytes(text.AsSpan(), span);
-
-        // Guard against embedded control characters breaking Doris Stream Load framing
-        for (var i = 0; i < written; i++)
+        // Without a negotiated CSV escaping protocol these inputs either change field
+        // boundaries or become SQL NULL. Refuse the whole row rather than alter it.
+        if (text == @"\N" || text.AsSpan().IndexOfAny((char)ColumnSeparator, (char)LineDelimiter) >= 0)
         {
-            if (span[i] == ColumnSeparator || span[i] == LineDelimiter)
-            {
-                span[i] = (byte)' ';
-            }
+            throw new InvalidDataException("unrepresentable_stream_load_field");
         }
 
-        Advance(written);
+        var span = GetSpan(s_utf8.GetMaxByteCount(text.Length));
+        Advance(s_utf8.GetBytes(text.AsSpan(), span));
     }
 
     private void WriteUtf8String(string asciiText)
@@ -440,7 +452,7 @@ public sealed class DorisRowEncoder : IDisposable
 
     private Span<byte> GetSpan(int sizeHint)
     {
-        var required = _written + Math.Max(1, sizeHint);
+        var required = checked(_written + Math.Max(1, sizeHint));
         var buf = _buffer;
         if (buf is null)
         {

@@ -8,11 +8,25 @@ namespace LetheWake.Core.Translation;
 /// </summary>
 public static class DorisSqlWriter
 {
+    public static IReadOnlyList<SqlStatement> WriteWideTableCommands(string database, WideTableConfig definition)
+    {
+        NameGuard.ValidateIdentifier(definition.Name, "wide table");
+        if (definition.Kind == WideTableKind.AsyncMv)
+        {
+            return [new SqlStatement(WriteCreateAsyncMaterializedViewDdl(database, definition), [])];
+        }
+        if (definition.Kind != WideTableKind.SqlScript) throw new ArgumentException("invalid_wide_table_kind");
+        var commands = SplitSqlStatements(definition.QuerySql);
+        if (commands.Count == 0) throw new InvalidOperationException("script_empty");
+        return commands.Select(sql => new SqlStatement(sql, [])).ToArray();
+    }
+
     public static SqlStatement WritePartitionFingerprintsQuery(
         string database,
         TableSyncConfig table,
         DateOnly fromDay,
-        DateOnly toDay)
+        DateOnly toDay,
+        string? temporaryPartitionName = null)
     {
         if (string.IsNullOrWhiteSpace(table.PartitionColumn))
         {
@@ -21,11 +35,15 @@ public static class DorisSqlWriter
         }
 
         var qualifiedTable = FormatObject(database, table.TargetTable);
+        if (temporaryPartitionName is not null)
+        {
+            qualifiedTable += $" TEMPORARY PARTITION ({NameGuard.QuoteBacktick(temporaryPartitionName, "temporary partition")})";
+        }
         var partCol = NameGuard.QuoteBacktick(table.PartitionColumn, "partition column");
         var checksumExpr = string.IsNullOrWhiteSpace(table.ChecksumNumericColumn)
             ? "NULL"
-            : $"CAST(SUM({NameGuard.QuoteBacktick(table.ChecksumNumericColumn, "checksum column")}) AS DECIMAL(38,6))";
-        var hashExpr = BuildMd5HashSumExpr(table.ChecksumColumns);
+            : $"CAST(SUM({NameGuard.QuoteBacktick(table.ChecksumNumericColumn, "checksum column")}) AS DECIMAL(38,{FingerprintSqlWriter.SumScale(table)}))";
+        var hashExpr = FingerprintSqlWriter.HashSum(table, FingerprintDialect.Doris);
 
         var sql = $"""
             SELECT DATE({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum, {hashExpr} AS hash_sum
@@ -41,18 +59,6 @@ public static class DorisSqlWriter
                 new SqlParam("@fromTs", fromDay.ToDateTime(TimeOnly.MinValue)),
                 new SqlParam("@toTs", toDay.AddDays(1).ToDateTime(TimeOnly.MinValue))
             ]);
-    }
-
-    private static string BuildMd5HashSumExpr(IReadOnlyList<string> columns)
-    {
-        if (columns.Count == 0)
-        {
-            return "NULL";
-        }
-
-        var parts = columns.Select(c => $"IFNULL(CAST({NameGuard.QuoteBacktick(c, "checksum column")} AS STRING), '')");
-        var concat = $"CONCAT_WS('|', {string.Join(", ", parts)})";
-        return $"SUM(CAST(CONV(SUBSTR(MD5({concat}), 1, 8), 16, 10) AS BIGINT))";
     }
 
     public static SqlStatement WriteAddTemporaryPartition(
@@ -130,43 +136,18 @@ public static class DorisSqlWriter
     {
         var qualifiedTable = FormatObject(database, config.TargetTable);
 
-        // Determine UNIQUE KEY columns: configured PKs (or discovered PKs) + PartitionColumn (required by Doris).
-        var keyNames = new List<string>();
-        var configuredPks = config.PrimaryKeys.Count > 0
-            ? config.PrimaryKeys
-            : schema.Columns.Where(c => c.IsPrimaryKey).Select(c => c.Name).ToList();
-
-        foreach (var pk in configuredPks)
-        {
-            if (!keyNames.Contains(pk, StringComparer.OrdinalIgnoreCase))
-            {
-                keyNames.Add(pk);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(config.PartitionColumn) &&
-            !keyNames.Contains(config.PartitionColumn, StringComparer.OrdinalIgnoreCase))
-        {
-            keyNames.Add(config.PartitionColumn);
-        }
-
-        if (keyNames.Count == 0 && schema.Columns.Count > 0)
-        {
-            keyNames.Add(schema.Columns[0].Name);
-        }
+        var keyNames = TargetKey.Resolve(config, schema);
+        var projection = SchemaFingerprint.Project(schema, config);
 
         // Doris requires UNIQUE KEY columns to appear first in the column list in the same order.
-        var byName = schema.Columns.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
-        var orderedColumns = new List<ColumnSchema>(schema.Columns.Count);
+        var byName = projection.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
+        var orderedColumns = new List<ColumnSchema>(projection.Count);
         foreach (var k in keyNames)
         {
-            if (byName.TryGetValue(k, out var col))
-            {
-                orderedColumns.Add(col);
-            }
+            orderedColumns.Add(byName[k]);
         }
 
-        foreach (var col in schema.Columns)
+        foreach (var col in projection)
         {
             if (!keyNames.Contains(col.Name, StringComparer.OrdinalIgnoreCase))
             {
@@ -205,13 +186,8 @@ public static class DorisSqlWriter
         return sb.ToString();
     }
 
-    public static SqlStatement WriteListMaterializedViews(string database)
-    {
-        var db = NameGuard.ValidateIdentifier(database, nameof(database));
-        return new SqlStatement(
-            "SELECT Name, State, SyncWithBaseTable, RefreshType, LastRefreshState, LastRefreshTime, LastRefreshDuration, ErrorMsg FROM mv_infos(\"database\" = @db)",
-            [new SqlParam("@db", db)]);
-    }
+    public static SqlStatement WriteListMaterializedViews(string database) =>
+        DorisLoadSqlWriter.WriteListMaterializedViews(database);
 
     public static string WriteDropMaterializedView(string database, string materializedViewName)
     {
@@ -335,14 +311,21 @@ public static class DorisSqlWriter
             CanonicalType.DateTime => "DATETIME(6)",
             CanonicalType.Decimal => FormatDecimalType(column.Precision, column.Scale),
             CanonicalType.Binary => "STRING",
-            _ => column.MaxLength is > 0 and <= 65533 ? $"VARCHAR({Math.Max(column.MaxLength.Value * 2, 64)})" : "STRING"
+            _ => column.MaxLength is > 0 and <= 65533
+                ? $"VARCHAR({Math.Clamp(column.MaxLength.Value * 2, 64, 65533)})"
+                : "STRING"
         };
     }
 
     private static string FormatDecimalType(int? precision, int? scale)
     {
-        var p = precision is > 0 and <= 38 ? precision.Value : 38;
-        var s = scale is >= 0 and <= 18 ? Math.Min(scale.Value, p) : Math.Min(6, p);
+        if (precision is not (>= 1 and <= 38) || scale is not (>= 0 and <= 38))
+        {
+            throw new InvalidOperationException("decimal_mapping_requires_explicit_precision");
+        }
+
+        var p = Math.Max(precision.Value, scale.Value);
+        var s = scale.Value;
         return $"DECIMAL({p}, {s})";
     }
 

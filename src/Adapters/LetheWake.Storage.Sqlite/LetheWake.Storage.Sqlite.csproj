@@ -6,5 +6,6 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.5" />
     <ProjectReference Include="..\..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\..\LetheWake.Core\LetheWake.Core.csproj" />
   </ItemGroup>
 </Project>

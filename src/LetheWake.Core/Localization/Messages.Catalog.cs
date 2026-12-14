@@ -1,0 +1,92 @@
+namespace LetheWake.Core.Localization;
+
+public static partial class Messages
+{
+    private static void AddCatalogMessages(Dictionary<string, string> catalog, bool zh)
+    {
+        catalog.Add("web.catalog.title", zh ? "SVG 视觉元素库" : "SVG visual library");
+        catalog.Add("web.catalog.back", zh ? "返回控制台" : "Back to console");
+        catalog.Add("web.catalog.dark", zh ? "切换到深色" : "Use dark theme");
+        catalog.Add("web.catalog.light", zh ? "切换到浅色" : "Use light theme");
+        catalog.Add("web.catalog.lang", zh ? "English" : "中文");
+        catalog.Add("web.catalog.exportAll", zh ? "下载全部 SVG 符号" : "Download SVG sprite");
+        catalog.Add("web.catalog.export", zh ? "下载 {0} SVG" : "Download {0} SVG");
+        catalog.Add("web.catalog.sample", zh ? "示例数据" : "Sample data");
+        catalog.Add("web.catalog.flow", zh ? "同步链路" : "Data flow");
+        catalog.Add("web.catalog.lineage", zh ? "宽表血缘" : "Lineage");
+        catalog.Add("web.catalog.preview", zh ? "图形预览" : "Graphic preview");
+        catalog.Add("web.catalog.timeline", zh ? "选择示例分区" : "Choose a sample partition");
+        catalog.Add("web.catalog.rows", zh ? "行" : "rows");
+        catalog.Add("web.catalog.downstream", zh ? "下游宽表" : "Downstream view");
+        catalog.Add("web.catalog.orders", zh ? "生产工单" : "Work orders");
+        catalog.Add("web.catalog.products", zh ? "产品档案" : "Products");
+        catalog.Add("web.catalog.orderView", zh ? "工单生产明细" : "Order details");
+        catalog.Add("web.catalog.before", zh ? "补数前" : "Before repair");
+        catalog.Add("web.catalog.upstream", zh ? "上游待核对" : "Review upstream");
+        catalog.Add("web.catalog.matched", zh ? "上游对账一致" : "Upstream checks passed");
+        catalog.Add("web.catalog.search", zh ? "搜索名称或用途" : "Search by name or use");
+        catalog.Add("web.catalog.icons", zh ? "图标与字标" : "Icons & wordmark");
+        catalog.Add("web.catalog.empty", zh ? "未找到匹配的图标" : "No matching symbols");
+        catalog.Add("web.catalog.error", zh ? "图形加载失败" : "Unable to load symbols");
+        catalog.Add("web.catalog.retry", zh ? "重新加载" : "Reload");
+        catalog.Add("web.catalog.group.identity", zh ? "品牌标识" : "Identity");
+        catalog.Add("web.catalog.group.monitor", zh ? "运行监控" : "Operations");
+        catalog.Add("web.catalog.group.data", zh ? "数据与同步" : "Data & sync");
+        catalog.Add("web.catalog.group.status", zh ? "任务状态" : "Task status");
+        catalog.Add("web.catalog.group.markers", zh ? "节点与分区" : "Nodes & partitions");
+        catalog.Add("web.catalog.group.controls", zh ? "导航与操作" : "Navigation & actions");
+
+        catalog.Add("web.catalog.symbol.wordmark", zh ? "LetheWake 字标" : "LetheWake wordmark");
+        catalog.Add("web.catalog.symbol.activity", zh ? "进程心跳" : "Heartbeat");
+        catalog.Add("web.catalog.symbol.tasks", zh ? "后台任务" : "Background tasks");
+        catalog.Add("web.catalog.symbol.logs", zh ? "运行日志" : "Run logs");
+        catalog.Add("web.catalog.symbol.settings", zh ? "系统配置" : "Settings");
+        catalog.Add("web.catalog.symbol.moon", zh ? "深色模式" : "Dark mode");
+        catalog.Add("web.catalog.symbol.sun", zh ? "浅色模式" : "Light mode");
+        catalog.Add("web.catalog.symbol.language", zh ? "切换语言" : "Switch language");
+        catalog.Add("web.catalog.symbol.search", zh ? "搜索" : "Search");
+        catalog.Add("web.catalog.symbol.close", zh ? "关闭面板" : "Close panel");
+        catalog.Add("web.catalog.symbol.plus", zh ? "新增或展开" : "Add or expand");
+        catalog.Add("web.catalog.symbol.minus", zh ? "收起明细" : "Collapse details");
+        catalog.Add("web.catalog.symbol.arrow-left", zh ? "返回上页" : "Back");
+        catalog.Add("web.catalog.symbol.arrow-right", zh ? "前往下一页" : "Forward");
+        catalog.Add("web.catalog.symbol.external", zh ? "打开关联对象" : "Open related item");
+        catalog.Add("web.catalog.symbol.chevron-down", zh ? "展开菜单" : "Open menu");
+        catalog.Add("web.catalog.symbol.chevron-right", zh ? "进入详情" : "View details");
+        catalog.Add("web.catalog.symbol.check", zh ? "确认选择" : "Confirm selection");
+        catalog.Add("web.catalog.symbol.copy", zh ? "复制内容" : "Copy");
+        catalog.Add("web.catalog.symbol.download", zh ? "下载文件" : "Download");
+        catalog.Add("web.catalog.symbol.save", zh ? "保存配置" : "Save configuration");
+        catalog.Add("web.catalog.symbol.trash", zh ? "删除配置" : "Remove configuration");
+        catalog.Add("web.catalog.symbol.edit", zh ? "编辑规则" : "Edit rules");
+        catalog.Add("web.catalog.symbol.refresh", zh ? "刷新数据" : "Refresh data");
+        catalog.Add("web.catalog.symbol.bell", zh ? "告警通知" : "Notifications");
+        catalog.Add("web.catalog.symbol.alert", zh ? "风险提示" : "Warning");
+        catalog.Add("web.catalog.symbol.clock", zh ? "耗时" : "Duration");
+        catalog.Add("web.catalog.symbol.stop", zh ? "取消任务" : "Cancel task");
+        catalog.Add("web.catalog.symbol.play", zh ? "执行任务" : "Run task");
+        catalog.Add("web.catalog.symbol.database", zh ? "数据源" : "Data source");
+        catalog.Add("web.catalog.symbol.table", zh ? "数据表" : "Table");
+        catalog.Add("web.catalog.symbol.partition", zh ? "数据分区" : "Partition");
+        catalog.Add("web.catalog.symbol.repair", zh ? "分区补数" : "Rebuild partition");
+        catalog.Add("web.catalog.symbol.inspect", zh ? "数据巡检" : "Inspect data");
+        catalog.Add("web.catalog.symbol.sync", zh ? "同步数据" : "Sync data");
+        catalog.Add("web.catalog.symbol.pipeline", zh ? "同步管道" : "Pipeline");
+        catalog.Add("web.catalog.symbol.wide", zh ? "宽表视图" : "Wide table");
+        catalog.Add("web.catalog.symbol.link", zh ? "关联关系" : "Relationship");
+        catalog.Add("web.catalog.symbol.code", zh ? "查看 SQL" : "View SQL");
+        catalog.Add("web.catalog.symbol.eye", zh ? "样本预览" : "Preview rows");
+        catalog.Add("web.catalog.symbol.status-ok", zh ? "已完成" : "Completed");
+        catalog.Add("web.catalog.symbol.status-fail", zh ? "执行失败" : "Failed");
+        catalog.Add("web.catalog.symbol.status-warn", zh ? "需要关注" : "Needs attention");
+        catalog.Add("web.catalog.symbol.status-idle", zh ? "空闲" : "Idle");
+        catalog.Add("web.catalog.symbol.status-running", zh ? "执行中" : "Running");
+        catalog.Add("web.catalog.symbol.status-review", zh ? "待复核" : "Awaiting review");
+        catalog.Add("web.catalog.symbol.node-source", zh ? "源端节点" : "Source node");
+        catalog.Add("web.catalog.symbol.node-target", zh ? "目标节点" : "Target node");
+        catalog.Add("web.catalog.symbol.day-ok", zh ? "一致" : "Matched");
+        catalog.Add("web.catalog.symbol.day-review", zh ? "待复核" : "Review");
+        catalog.Add("web.catalog.symbol.day-fail", zh ? "有差异" : "Mismatch");
+        catalog.Add("web.catalog.symbol.day-unknown", zh ? "未巡检" : "Not checked");
+    }
+}

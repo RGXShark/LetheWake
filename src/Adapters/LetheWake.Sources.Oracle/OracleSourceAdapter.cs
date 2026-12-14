@@ -12,7 +12,7 @@ namespace LetheWake.Sources.Oracle;
 /// Supports multi-tier parallel splitting (ROWID extents -> PartitionColumn time ranges -> numeric PK ranges -> full scan),
 /// UPDATE_TIME / MLOG$_ incremental modes, 38-digit NUMBER overflow protection, and cross-DB MD5 partition fingerprints.
 /// </summary>
-public sealed class OracleSourceAdapter : ISourceAdapter
+public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary
 {
     public SourceKind Kind => SourceKind.Oracle;
 
@@ -20,8 +20,26 @@ public sealed class OracleSourceAdapter : ISourceAdapter
     {
         await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
-        await using var cmd = new OracleCommand("SELECT 1 FROM DUAL", conn);
+        await using var cmd = CreateCommand(conn, OracleSqlWriter.WriteProbe(), connection.CommandTimeoutSeconds);
         _ = await cmd.ExecuteScalarAsync(ct);
+    }
+
+    public async Task<SyncWatermark> CaptureBoundaryAsync(
+        SourceConnectionConfig connection, TableSyncConfig table, CancellationToken ct)
+    {
+        if (table.IncrementalStrategy == IncrementalStrategy.OracleMlog)
+        {
+            // MAX(SEQUENCE$$) can skip transactions that have not yet committed.
+            throw new InvalidOperationException("mlog_explicit_sequence_required");
+        }
+
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
+        await conn.OpenAsync(ct);
+        await using var cmd = CreateCommand(conn, OracleSqlWriter.WriteSourceTimeQuery(), connection.CommandTimeoutSeconds);
+        var clock = await cmd.ExecuteScalarAsync(ct);
+        return clock is DateTime time
+            ? new SyncWatermark(new DateTimeOffset(time), null, DateTimeOffset.UtcNow)
+            : throw new InvalidOperationException("source_clock_unavailable");
     }
 
     public async Task<TableSchema> DescribeTableAsync(
@@ -131,12 +149,13 @@ public sealed class OracleSourceAdapter : ISourceAdapter
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 
-        await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+        var isMlog = split is OracleMlogSinceSplit;
+        var validate = isMlog ? TargetKey.CreateValidator(table) : null;
+        await using var reader = await ExecuteReaderAsync(cmd, isMlog, ct);
         reader.FetchSize = Math.Max(reader.RowSize * 1024, connection.FetchSizeBytes);
 
         var updateOrdinal = FindColumnIndex(table.Columns, table.UpdateTimeColumn);
         var columnCount = table.Columns.Count;
-        var isMlog = split is OracleMlogSinceSplit;
 
         while (await reader.ReadAsync(ct))
         {
@@ -149,17 +168,39 @@ public sealed class OracleSourceAdapter : ISourceAdapter
             var wmTime = ExtractWatermarkTime(values, updateOrdinal);
             if (isMlog)
             {
-                var dmlType = reader.IsDBNull(columnCount) ? "U" : reader.GetString(columnCount);
+                var dmlType = reader.IsDBNull(columnCount) ? "" : reader.GetString(columnCount);
+                if (dmlType == "G")
+                {
+                    throw new InvalidOperationException("mlog_sequence_gap");
+                }
+
                 var seq = reader.GetInt64(columnCount + 1);
-                var op = dmlType.Equals("D", StringComparison.OrdinalIgnoreCase)
-                    ? RowOperation.Delete
-                    : RowOperation.Upsert;
-                yield return new RowRecord(values, op, wmTime, seq);
+                var operation = dmlType switch
+                {
+                    "D" => RowOperation.Delete,
+                    "U" => RowOperation.Upsert,
+                    _ => throw new InvalidOperationException("mlog_operation_unknown")
+                };
+                var change = new RowRecord(values, operation, wmTime, seq);
+                validate!(change);
+                yield return change;
             }
             else
             {
                 yield return new RowRecord(values, RowOperation.Upsert, wmTime);
             }
+        }
+    }
+
+    private static async Task<OracleDataReader> ExecuteReaderAsync(OracleCommand command, bool isMlog, CancellationToken ct)
+    {
+        try
+        {
+            return await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+        }
+        catch (OracleException ex) when (isMlog && ex.Number == 904)
+        {
+            throw new InvalidOperationException("mlog_required_column_missing", ex);
         }
     }
 
@@ -178,11 +219,16 @@ public sealed class OracleSourceAdapter : ISourceAdapter
                     $"Table '{table.Name}' uses OracleMlog strategy but OracleMlogTable is not configured.");
             }
 
+            if (table.PurgeOracleMlogAfterSync && !table.DedicatedOracleMlog)
+            {
+                throw new InvalidOperationException("mlog_exclusive_ownership_required");
+            }
+
             split = new OracleMlogSinceSplit(
                 "inc_mlog",
                 table.OracleMlogTable,
                 table.PrimaryKeys,
-                watermark?.LastSequence ?? 0L,
+                watermark?.LastSequence ?? throw new InvalidOperationException("initialization_required"),
                 table.MlogMaxBatchRows);
         }
         else
@@ -193,8 +239,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
                     $"Table '{table.Name}' uses UpdateTime strategy but UpdateTimeColumn is not configured.");
             }
 
-            var since = watermark?.LastUpdateTime?.LocalDateTime.AddSeconds(-Math.Max(0, table.LookbackSeconds))
-                ?? DateTime.Now.AddDays(-1);
+            var since = SourceReadWindow.Since(table, watermark);
             split = new UpdateTimeSinceSplit("inc_updatetime", table.UpdateTimeColumn, since);
         }
 
@@ -240,7 +285,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
         {
             var day = DateOnly.FromDateTime(reader.GetDateTime(0));
             var count = reader.GetInt64(1);
-            decimal? checksum = reader.IsDBNull(2) ? null : Convert.ToDecimal(reader.GetValue(2));
+            decimal? checksum = reader.IsDBNull(2) ? null : ExactDecimal.Parse(reader.GetString(2));
             long? hashSum = reader.IsDBNull(3) ? null : Convert.ToInt64(reader.GetValue(3));
             results.Add(new PartitionFingerprint(day, count, checksum, hashSum));
         }
@@ -262,13 +307,31 @@ public sealed class OracleSourceAdapter : ISourceAdapter
             return;
         }
 
+        if (!table.DedicatedOracleMlog || watermark.AcknowledgeAfterSequence is not { } after)
+        {
+            throw new InvalidOperationException("mlog_verified_ack_required");
+        }
+
+        if (watermark.LastSequence.Value == after)
+        {
+            return;
+        }
+
         var stmt = OracleSqlWriter.WritePurgeMlogStatement(
-            table.SourceSchema, table.OracleMlogTable, watermark.LastSequence.Value);
+            table.SourceSchema, table.OracleMlogTable, after, watermark.LastSequence.Value);
 
         await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
+        await using var tx = conn.BeginTransaction();
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
-        await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Transaction = tx;
+        var deleted = await cmd.ExecuteNonQueryAsync(ct);
+        if (deleted != 0 && deleted != watermark.LastSequence.Value - after)
+        {
+            throw new InvalidOperationException("mlog_ack_count_mismatch");
+        }
+
+        await tx.CommitAsync(ct);
     }
 
     private static async Task<IReadOnlyList<SplitSpec>?> TryPlanRowIdSplitsAsync(
@@ -308,7 +371,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
 
             return splits;
         }
-        catch
+        catch (OracleException ex) when (!ct.IsCancellationRequested && ex.Number is 942 or 1031 or 904 or 6550)
         {
             return null;
         }
@@ -330,7 +393,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
             await using var cmd = CreateCommand(conn, stmt, timeoutSeconds);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
 
-            if (!await reader.ReadAsync(ct) || reader.IsDBNull(0) || reader.IsDBNull(1))
+            if (!await reader.ReadAsync(ct) || reader.IsDBNull(0) || reader.IsDBNull(1) || reader.GetInt64(2) != 0)
             {
                 return null;
             }
@@ -362,7 +425,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter
 
             return splits;
         }
-        catch
+        catch (OracleException ex) when (!ct.IsCancellationRequested && ex.Number is 942 or 1031)
         {
             return null;
         }
@@ -396,19 +459,9 @@ public sealed class OracleSourceAdapter : ISourceAdapter
                 return null;
             }
 
-            var span = maxId - minId + 1;
-            var step = Math.Max(1L, (span + desiredSplits - 1) / desiredSplits);
-            var splits = new List<SplitSpec>(desiredSplits);
-
-            for (var start = minId; start <= maxId; start += step)
-            {
-                var end = Math.Min(maxId, start + step - 1);
-                splits.Add(new NumericRangeSplit($"pk_{splits.Count:D3}", pkColumn, start, end));
-            }
-
-            return splits;
+            return SourceReadWindow.NumericSplits(pkColumn, minId, maxId, desiredSplits);
         }
-        catch
+        catch (OracleException ex) when (!ct.IsCancellationRequested && ex.Number is 942 or 1031)
         {
             return null;
         }

@@ -1,0 +1,35 @@
+{
+  "FormatVersion": 2,
+  "ProjectName": "plugin-demo",
+  "StateDbPath": "./demo.state.db",
+  "Connections": {
+    "orders": {
+      "Role": "source",
+      "ProviderId": "example.orders.ndjson",
+      "InstanceId": "example-input-01",
+      "Options": { "Path": "./input/orders.ndjson" }
+    },
+    "audit": {
+      "Role": "sink",
+      "ProviderId": "example.audit.ledger",
+      "InstanceId": "example-output-01",
+      "Options": { "Directory": "./output" }
+    }
+  },
+  "Pipelines": [
+    {
+      "PipelineId": "orders-01",
+      "Name": "orders",
+      "Source": "orders",
+      "SourceTable": "orders",
+      "Target": "audit",
+      "TargetTable": "orders_checked",
+      "PrimaryKeys": ["order_id"],
+      "Initialization": "RequireFull",
+      "Strategy": "orderedSequence",
+      "Transforms": [
+        { "ProviderId": "example.status.map", "Options": { "Column": "status" } }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+using LetheWake.Contracts;
+
+namespace LetheWake.Core.Translation;
+
+public static class DorisLoadSqlWriter
+{
+    public static SqlStatement WriteProbe() => new("SELECT 1", []);
+
+    public static SqlStatement WriteLoadHistory(string database, string label) =>
+        new($"SHOW STREAM LOAD FROM {NameGuard.QuoteBacktick(database, "database")} WHERE LABEL = @label",
+            [new SqlParam("@label", label)]);
+
+    public static SqlStatement WriteTemporaryPartitions(string database, string table) =>
+        new($"SHOW TEMPORARY PARTITIONS FROM {NameGuard.QuoteBacktick(database, "database")}.{NameGuard.QuoteBacktick(table, "table")}", []);
+
+    // mv_infos describes the definition and last metadata state. The refresh
+    // timestamp and diagnostics belong to the matching task, not to mv_infos.
+    public static SqlStatement WriteListMaterializedViews(string database)
+    {
+        var db = NameGuard.ValidateIdentifier(database, "database");
+        const string sql = """
+            SELECT m.Name, m.State, m.SyncWithBaseTables AS SyncWithBaseTable,
+                   m.RefreshInfo AS RefreshType,
+                   COALESCE(t.Status, m.RefreshState) AS LastRefreshState,
+                   UNIX_TIMESTAMP(TRY_CAST(t.FinishTime AS DATETIME)) AS FinishEpoch,
+                   t.DurationMs AS LastRefreshDuration,
+                   COALESCE(NULLIF(t.ErrorMsg, ''), m.SchemaChangeDetail) AS ErrorMsg
+            FROM mv_infos("database" = @db) m
+            LEFT JOIN (
+                SELECT JobName, MvId, Status, FinishTime, DurationMs, ErrorMsg,
+                       ROW_NUMBER() OVER (PARTITION BY MvId, JobName ORDER BY CreateTime DESC, TaskId DESC) AS rn
+                FROM tasks("type" = "mv")
+                WHERE MvDatabaseName = @db
+            ) t ON t.MvId = m.Id AND t.JobName = m.JobName AND t.rn = 1
+            """;
+        return new SqlStatement(sql, [new SqlParam("@db", db)]);
+    }
+
+    // MERGE evaluates the DELETE condition against the input fields. The last
+    // field is a temporary CSV column, not a physical column of the target.
+    public static (string Columns, string DeleteCondition) WriteMergeHeaders(IReadOnlyList<string> columns)
+    {
+        if (columns.Count == 0)
+        {
+            throw new ArgumentException("missing_load_columns", nameof(columns));
+        }
+
+        var names = columns.Select(c => NameGuard.ValidateIdentifier(c, "column")).ToList();
+        var flag = "_lw_delete_flag";
+        for (var index = 1; names.Contains(flag, StringComparer.OrdinalIgnoreCase); index++)
+        {
+            flag = $"_lw_delete_flag_{index}";
+        }
+
+        names.Add(flag);
+        return (string.Join(',', names), $"{flag}=1");
+    }
+}

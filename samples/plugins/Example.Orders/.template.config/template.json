@@ -1,0 +1,17 @@
+{
+  "author": "Semevia",
+  "classifications": [
+    "LetheWake",
+    "Plugin"
+  ],
+  "identity": "LetheWake.Template.Example.Orders",
+  "name": "LetheWake source plugin",
+  "shortName": "lethewake-source",
+  "sourceName": "Example.Orders",
+  "defaultName": "Example.Orders",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  }
+}

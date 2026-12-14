@@ -8,6 +8,10 @@ namespace LetheWake.Core.Translation;
 /// </summary>
 public static class MySqlSqlWriter
 {
+    public static SqlStatement WriteProbe() => new("SELECT 1", []);
+
+    public static SqlStatement WriteSourceTimeQuery() => new("SELECT CURRENT_TIMESTAMP(6)", []);
+
     public static SqlStatement WriteSelect(TableSyncConfig table, SplitSpec split)
     {
         if (table.Columns.Count == 0)
@@ -65,7 +69,7 @@ public static class MySqlSqlWriter
         if (string.IsNullOrWhiteSpace(schemaName))
         {
             const string sql = """
-                SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY
+                SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, COALESCE(NUMERIC_SCALE, DATETIME_PRECISION), CHARACTER_OCTET_LENGTH, COLUMN_KEY, COLUMN_TYPE
                 FROM INFORMATION_SCHEMA.COLUMNS
                 WHERE TABLE_SCHEMA = DATABASE()
                   AND TABLE_NAME = @table_name
@@ -76,7 +80,7 @@ public static class MySqlSqlWriter
 
         var validSchema = NameGuard.ValidateIdentifier(schemaName, "schema");
         const string scopedSql = """
-            SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY
+            SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, COALESCE(NUMERIC_SCALE, DATETIME_PRECISION), CHARACTER_OCTET_LENGTH, COLUMN_KEY, COLUMN_TYPE
             FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = @schema_name
               AND TABLE_NAME = @table_name
@@ -98,8 +102,8 @@ public static class MySqlSqlWriter
         var partCol = NameGuard.QuoteBacktick(table.PartitionColumn, "partition column");
         var checksumExpr = string.IsNullOrWhiteSpace(table.ChecksumNumericColumn)
             ? "NULL"
-            : $"CAST(SUM({NameGuard.QuoteBacktick(table.ChecksumNumericColumn, "checksum column")}) AS DECIMAL(38,6))";
-        var hashExpr = BuildMd5HashSumExpr(table.ChecksumColumns);
+            : $"CAST(SUM({NameGuard.QuoteBacktick(table.ChecksumNumericColumn, "checksum column")}) AS DECIMAL(38,{FingerprintSqlWriter.SumScale(table)}))";
+        var hashExpr = FingerprintSqlWriter.HashSum(table, FingerprintDialect.MySql);
 
         var sql = $"""
             SELECT DATE({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum, {hashExpr} AS hash_sum
@@ -115,18 +119,6 @@ public static class MySqlSqlWriter
                 new SqlParam("@from_ts", fromDay.ToDateTime(TimeOnly.MinValue)),
                 new SqlParam("@to_ts", toDay.AddDays(1).ToDateTime(TimeOnly.MinValue))
             ]);
-    }
-
-    private static string BuildMd5HashSumExpr(IReadOnlyList<string> columns)
-    {
-        if (columns.Count == 0)
-        {
-            return "NULL";
-        }
-
-        var parts = columns.Select(c => $"IFNULL(CAST({NameGuard.QuoteBacktick(c, "checksum column")} AS CHAR), '')");
-        var concat = $"CONCAT_WS('|', {string.Join(", ", parts)})";
-        return $"CAST(SUM(CONV(SUBSTR(MD5({concat}), 1, 8), 16, 10)) AS SIGNED)";
     }
 
     public static CanonicalType MapNativeType(string nativeType)

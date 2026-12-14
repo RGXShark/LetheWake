@@ -32,6 +32,7 @@
   <ItemGroup>
     <ProjectReference Include="..\LetheWake.Contracts\LetheWake.Contracts.csproj" />
     <ProjectReference Include="..\LetheWake.Core\LetheWake.Core.csproj" />
+    <ProjectReference Include="..\LetheWake.PluginHost\LetheWake.PluginHost.csproj" />
     <ProjectReference Include="..\Adapters\LetheWake.Sources.Oracle\LetheWake.Sources.Oracle.csproj" Condition="'$(EnableOracleSource)' == 'true'" />
     <ProjectReference Include="..\Adapters\LetheWake.Sources.MySql\LetheWake.Sources.MySql.csproj" Condition="'$(EnableMySqlSource)' == 'true'" />
     <ProjectReference Include="..\Adapters\LetheWake.Sink.Doris\LetheWake.Sink.Doris.csproj" Condition="'$(EnableDorisSink)' == 'true'" />

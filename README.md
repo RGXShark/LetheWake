@@ -1,424 +1,548 @@
-# LetheWake
+# LetheWake · 轻量、可扩展的 .NET ETL/ELT 引擎
 
-**LetheWake** 是一款零 JVM、基于 **.NET 11（C#）** 的高性能独立数据摆渡、宽表联动与定时巡检自愈引擎，专为 **Oracle（MES / RPT）与 MySQL（WMS / OA）→ Apache Doris 4.x** 场景设计
+LetheWake 用来**在数据库之间做全量和增量同步，并自动核对两边的数据是否一致**。可以用命令行同步一张表，也可以让程序定时运行，在自带的网页控制台里查看进度、查找差异和补数。项目用 C# 和 .NET 11 编写，运行时不依赖 JVM。
 
----
+**目前内置的数据库同步路径是 Oracle / MySQL → Apache Doris 4.x。** 写入前可以逐行改名、转换类型、映射值或过滤数据。多表关联和汇总仍然在 Doris 中执行。也可以单独开发读取、转换或写入插件，不需要重新编译 CLI 和 Web。可以直接查看[数据库支持列表](#databases)、[插件开发入门](#plugins)和[未来方向](#roadmap)。
 
-## 一、项目解决什么问题？
+[![LetheWake 运行总览，工单表从 Oracle 同步到 Doris，12 月 11 日的分区少了 47 行](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg)
 
-在传统制造业 / 企业数仓链路中，常见痛点是：**在行存 OLTP（Oracle）里写存储过程或业务视图拼大宽表，再用重型第三方 ETL 工具定时抽到 Doris**：
+*运行总览（模拟数据）　12 月 11 日的工单分区在 Oracle 中有 12,840 行，在 Doris 中少了 47 行。* [查看更多页面截图](#screenshots)
 
-- **Oracle 聚合宽表成为性能瓶颈**；
-- **全量同步越跑越慢，增量同步又感知不到历史旧数据的 `UPDATE`、手工 SQL 改数或物理 `DELETE`**；
-- **引入 Java / Flink / SeaTunnel 等重型框架，运维和资源成本高**。
+比如工厂用 MES 管理生产工单，用 WMS 管理出入库。想知道一批工单完工后实际入库了多少，可以先把工单表和入库明细表分别同步到 Doris，再在 Doris 中把两张表关联起来，供报表查询。
 
-**LetheWake 采用“纯同步 + ELT 下沉”架构彻底根治上述问题**：
+已经同步过的工单，后来又有人手工修改了怎么办？如果工单状态改成了“已完工”，`UPDATE_TIME` 却没变，按更新时间同步就可能漏掉这次修改。两边的工单数量也一样，单看行数发现不了。把工单状态加入校验列以后，LetheWake 可以按天核对两边的数据。找到有差异的日期后，只需要重新同步这一天的数据。
+
+<a name="databases"></a>
+
+## 目前支持的数据库
+
+| 数据库 | 在 LetheWake 中的用途 | 目前可以做什么 |
+| --- | --- | --- |
+| [Oracle](src/Adapters/LetheWake.Sources.Oracle/) | 数据源 | 分片全量读取、按更新时间读取增量。配置物化视图日志后，还可以通过 `OracleMlog` 读取新增、修改和删除记录。无需安装 Oracle Instant Client。 |
+| [MySQL](src/Adapters/LetheWake.Sources.MySql/) | 数据源 | 分片全量读取、按更新时间回溯读取增量。可以按天巡检，发现漏掉的修改和物理删除。目前没有接入 binlog。 |
+| [Apache Doris 4.x](src/Adapters/LetheWake.Sink.Doris/) | 写入目标 | 通过 Stream Load 批量写入，核实写入结果，按天对账和替换分区，刷新异步物化视图或执行配置好的 SQL 脚本。 |
+| [SQLite](src/Adapters/LetheWake.Storage.Sqlite/) | 本地状态库 | 保存每条管道的同步进度、批次、历史记录和待办。仅供程序内部使用。 |
+
+可以在同一个项目中同时使用这两种来源。内置连接器暂不支持把 Oracle 或 MySQL 作为写入目标，也不能直接在这两个库之间互相同步。仓库中的文件源和本地账本用来演示插件接口，不计入数据库支持列表。
+
+## 第一次使用，如何打开 LetheWake
+
+**只想看看页面，或者了解一次同步是怎么完成的，可以先不准备数据库。** 仓库里附带了工单表和库存流水表的配置示例，测试也会自行准备数据。先启动本地 Web 服务，再用浏览器访问它。直接打开 `wwwroot/index.html` 无法读取管道配置和同步记录。
+
+**下载源码 → 安装 .NET SDK → 编译项目 → 启动控制台 → 查看示例管道。**
+
+下面的步骤只用到 .NET SDK 和浏览器。Node.js 用于后面的前端测试。
+
+### Windows
+
+1. **下载并解压源码。** 在仓库页面点击 **Code → Download ZIP**，把压缩包完整解压到本地。已经用 Git 克隆过的可以直接使用现有目录。
+2. **安装 .NET 11 SDK。** 在 [.NET 下载页](https://dotnet.microsoft.com/download/dotnet/11.0)选择适合自己系统的 SDK，版本要求见 [global.json](global.json)。只安装运行时无法从源码编译项目。
+3. **进入项目目录。** 打开能同时看到 `README.md`、`LetheWake.slnx`、`configs` 和 `src` 的文件夹，在地址栏输入 `powershell` 并回车。下文的命令都从这个目录开始运行。
+4. **编译项目。** 依次运行下面两条命令。第一条会显示当前项目使用的 SDK 版本，第二条会还原依赖并编译。第一次还原依赖通常需要联网，等到显示编译成功、0 个错误后再继续。
+
+   ```powershell
+   dotnet --version
+   dotnet build LetheWake.slnx -c Release
+   ```
+
+5. **准备一份自己的配置。** 在同一个窗口运行下面的命令。它会把[示例配置](configs/lethewake.sample.json)复制为 `configs/local.demo.json`。以后在页面上保存的修改会写进这份副本，已有的副本会保留。
+
+   ```powershell
+   if (-not (Test-Path -LiteralPath 'configs/local.demo.json')) {
+       Copy-Item -LiteralPath 'configs/lethewake.sample.json' -Destination 'configs/local.demo.json'
+   }
+   ```
+
+6. **启动网页。** 运行下面的命令。看到终端显示监听地址后，用浏览器打开 <http://127.0.0.1:5080/>。
+
+   ```powershell
+   dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
+   ```
+
+打开“同步管道”，第一次使用示例配置时，可以看到 `mes_work_order` 和 `wms_inventory_log` 两条管道。能看到这两个名称，说明网页已经可以读取本地配置。此时还没有执行同步，页面里没有历史记录，提示“未检测到主进程心跳”也是正常的。
+
+**使用网页时请保留启动它的终端窗口。** 在这个窗口按 `Ctrl+C` 可以停止服务。以后再打开时，进入同一个目录，运行第 6 步的命令即可。更新过源码后，先重新执行第 4 步。
+
+### Linux
+
+安装与 [global.json](global.json) 兼容的 .NET 11 SDK，在项目目录打开终端，依次运行下面的命令。
+
+```bash
+dotnet --version
+dotnet build LetheWake.slnx -c Release
+test -e configs/local.demo.json || cp configs/lethewake.sample.json configs/local.demo.json
+dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
+```
+
+在运行服务的电脑上访问 <http://127.0.0.1:5080/>。上面的地址只供本机访问。如果安装在另一台服务器上，请参考后面的[部署说明](#部署和日常使用)。
+
+### 想先试一次同步
+
+保持网页运行，另开一个终端进入项目目录。完成前面的编译后，Windows 和 Linux 都可以运行下面这条命令。
+
+```bash
+dotnet test tests/LetheWake.Tests -c Release --no-build --filter "FullyQualifiedName~RunTableSyncAsync_FullAndIncremental"
+```
+
+看到 **1 个测试通过**，就已经在本机跑完了一次全量和一次增量同步。这个[示例](tests/LetheWake.Tests/SyncEngineServiceTests.cs)里一开始有 5 行数据，每批最多写 2 行，所以分成了 3 批。全量结束后触发一次宽表刷新，再读入 2 行变化，最后保存的日志序号为 `99`。
+
+这里使用项目中的同步引擎和临时 SQLite 数据库，源库和 Doris 的响应由测试程序模拟。**测试使用自己的状态库，运行结果不会出现在刚才打开的网页里。** 如果想看看页面如何显示分区差异和上下游关系，可以打开[视觉元素库](http://127.0.0.1:5080/visuals.html)，里面有单独准备的演示数据。
+
+### 不熟悉命令行，也可以请 AI 协助
+
+如果使用的编程助手可以读取本机文件并运行命令，可以在项目目录中把下面这段话发给它。先用示例配置打开网页即可，不需要把数据库密码交给助手。
 
 ```text
-[ Oracle (MES / RPT 基表) ]      [ MySQL (WMS / OA 基表) ]
-             │                                │
-             └───────────────┬────────────────┘
-                             ▼
-            [ LetheWake（零 JVM 独立单文件引擎）]
-              · 多级并发分片全量（ROWID / 时间区间 / 主键区间）
-              · 增量追旧改（UpdateTime 回溯窗口 / Oracle MLOG$_ 日志）
-              · 分片本地零分配编码 + 多并发 .NET 11 原生 Zstd 压缩
-              · 分区指纹巡检（COUNT + 数值和 + 跨库 MD5 哈希和）+ 原子自愈
-                             │
-                             ▼  (HTTP Stream Load + MySQL 协议 9030)
-      [ Apache Doris 4.x（ODS Unique MoW 基表 + 异步物化视图宽表）]
-                             │
-             ┌───────────────┴───────────────┐
-             ▼                               ▼
-     [ DataEase BI 看板 ]          [ Semevia Dome（治理与本体层）]
+请帮我在这台电脑上运行 LetheWake，先用仓库里的示例配置了解项目。
+
+请阅读 README.md 和 global.json，检查当前目录和 .NET SDK 版本。
+编译 LetheWake.slnx 的 Release 版本，用本地配置副本启动网页控制台。
+如果已有个人配置，请保留原文件，另外创建一份演示配置。
+请确认网页能列出工单和库存两条示例管道，再运行 README 中的全量和增量同步测试。
+这次不连接业务库，也不执行真实写入。请告诉我访问地址、测试结果，以及怎样停止和重新启动服务。
 ```
 
-- **宽表聚合全部下沉到 Doris 4.x**（异步物化视图按分区自动增量刷新），彻底释放 Oracle；
-- **与上层 BI / 数据中台完全解耦**：通过 Doris 4.x 交接，不侵入业务系统，也不耦合企业权限框架。
+### 常见启动问题
 
----
+| 看到的情况 | 可以先检查什么 |
+| --- | --- |
+| 找不到 `dotnet`，或者提示没有匹配的 SDK | 重新打开终端，在项目目录运行 `dotnet --list-sdks`，对照 `global.json` 检查已安装的版本。 |
+| 还原 NuGet 包失败 | 查看第一条还原错误，检查包源和网络。还原成功后再编译。 |
+| 提示找不到程序或配置文件 | 确认已经使用 `-c Release` 编译，当前目录下有 `configs/local.demo.json`。 |
+| 浏览器无法访问，或端口已被占用 | 查看启动窗口中实际显示的地址。若 5080 已占用，把启动命令和浏览器地址中的端口一起改成 5081。 |
+| 网页能打开，但没有记录或心跳 | Web 和定时同步程序分别运行。只打开网页不会自动同步表，也不会启动守护进程。 |
+| 能看到表名，点开样本或宽表详情却报错 | 列表里的名称来自配置文件。读取源表样本和预览宽表结果需要连接对应数据库。 |
 
-## 二、核心特性
+<a name="plugins"></a>
 
-| 能力维度               | 实现亮点                                                                                                                                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **零 JVM、极简体积**     | 纯 `.NET 11` 托管实现，内置纯托管 Oracle 驱动（无需装 JDK、无需装 Oracle Instant Client）；Linux 压缩自包含单文件全量仅 **~43 MB**（裁剪为 `mysql+doris` 依赖框架版仅 **~5 MB**）                     |
-| **高吞吐流式内核**        | 分片本地 `DorisRowEncoder` 零分配日期 UTF-8 直写 + `\x01`/`\x02` 控制符防串列 + 多并发 `.NET 11` 原生 `ZstandardStream (Fastest)` 压缩；本地合成压测纯引擎吞吐达 **84 万行/秒**（10 万行压后仅 268 KB） |
-| **Oracle 三级分片兜底**  | 优先 `ROWID` 物理块分片（`user_extents` / `dba_extents`），无字典权限自动降级为 `PartitionColumn` 时间区间并发分片 → 单主键数值区间分片 → 全表扫描，最小权限账号也能跑满并发                                   |
-| **历史变更与删改闭环**      | 支持 `UpdateTime` 回溯窗口增量、Oracle `MLOG$_` 变更日志（有界拉取、主键去重、`__DORIS_DELETE_SIGN__` 删除、提交后自动清理），同步后自动触发 Doris 异步物化视图刷新                                         |
-| **定时巡检与原子自愈**      | 按天分区比对 `COUNT(*)`、数值列 `SUM()` 及**跨 Oracle/MySQL/Doris 一致的 MD5-32bit 哈希和**；发现手工 SQL 改数或物理删除后，自动在 Doris 建临时分区重抽并执行 `REPLACE PARTITION` 原子替换（零查询中断、彻底清僵尸行）  |
-| **生产级安全与防呆**       | 跨进程表级互斥锁（防并发踩踏 `target_busy`）、SHA-256 Schema 指纹漂移拦截（`source_schema_changed`）、Stream Load 超时 `get_load_state` 终态核实、凭据外置环境变量、企微/钉钉/飞书 Webhook 告警、滚动文件日志    |
-| **零手写 SQL 架构**     | 全仓强类型 `SplitSpec` AST + `NameGuard` 白名单 + 唯一 `Translation/*SqlWriter` 翻译点，所有架构边界由 `ArchitectureTests` 自动锁死                                               |
-| **原生多语言 & 现代 Web 台** | 内置 `zh-CN` / `en-US` 双语目录（`LocalizationTests` 保证 100% 键对齐），自带零外部 CDN 依赖的企业级 Web 运维控制台（`lethewake-web`，浅色/深色一键切换、全功能可视化操作与后台任务取消） |
-| **按 Target 裁剪打包**  | 通过 `-p:LetheWakeTargets=oracle+doris` / `mysql+doris` / `all` 按需编译适配器，不含多余驱动 DLL                                                                         |
+## 如何开发自己的插件
 
----
+假设你想接入一种新的数据源，或者在写入以前，把不同业务系统里的状态码统一成同一种写法。源端读取、逐行转换和目标写入可以分开实现。现有的 Oracle、MySQL 和 Doris 连接器跟随宿主一起发布，**原来的配置可以继续用，首次启动也不需要准备插件目录。**
 
-## 三、仓库结构
+建议先跑一次[文件同步示例](samples/plugins/lethewake.v2.json)。这个例子只需要本机文件，不依赖任何业务库。按照 [SDK 教程](docs/plugins/SDK.md)准备本地 NuGet 包和模板后，可以在仓库外创建三个独立项目。
 
-```text
-lethewake/
-├── AGENTS.md                                # 仓内极薄入口索引与架构硬边界
-├── LetheWake.slnx · Directory.Build.props   # .NET 11 解决方案与统一编译属性
-├── .agents/                                 # 集中化 Agent 规范（skills 随 Git；handoff 本地忽略）
-├── configs/
-│   ├── lethewake.sample.json                # 完整示例配置（含环境变量凭据、告警与日志）
-│   └── doris-4.0-ddl-template.sql           # Doris 4.x ODS Unique Key + 异步物化视图模板
-├── deploy/
-│   ├── lethewake.service                    # Linux systemd 主守护服务（固定时区 + 失败触发 OnFailure 告警）
-│   ├── lethewake-notify@.service            # 独立崩溃告警单元（主进程 OOM/SIGKILL 时抓 journalctl 立即推送）
-│   ├── lethewake-watchdog.service           # 独立进程外看门狗巡检单元（调用 lethewake-watchdog check）
-│   ├── lethewake-watchdog.timer             # 看门狗定时器（每分钟独立探活，主进程挂后持续复报）
-│   ├── install-windows-service.ps1          # Windows 服务/托管引导脚本
-│   └── docker-compose.synthetic.yml         # 本地合成测试容器栈（MySQL 8.4 + Doris 4.1.3）
-├── src/
-│   ├── LetheWake.Contracts/                 # 零依赖契约、强类型 SplitSpec AST 与 DTO
-│   ├── LetheWake.Core/                      # 流式管道、DorisRowEncoder、Heartbeat/WatchdogEvaluator、Localization、Notifications
-│   ├── LetheWake.Host.Cli/                  # 独立 CLI 与常驻守护进程（lethewake）
-│   ├── LetheWake.Host.Web/                  # 零 CDN 依赖的企业级双语 Web 运维控制台（lethewake-web）
-│   ├── LetheWake.Host.Watchdog/             # 完全解耦的独立看门狗进程（lethewake-watchdog，零数据库驱动依赖）
-│   └── Adapters/                            # 按 target 独立可裁剪打包的适配器
-│       ├── LetheWake.Sources.Oracle/
-│       ├── LetheWake.Sources.MySql/
-│       ├── LetheWake.Sink.Doris/
-│       └── LetheWake.Storage.Sqlite/
-└── tests/
-    └── LetheWake.Tests/                     # 单元测试、架构门禁、SQL 翻译、双语对齐与 20k/100k 合成库 E2E
-```
+| 模板 | 示例 | 可以观察到什么 |
+| --- | --- | --- |
+| `lethewake-source` | [订单文件源](samples/plugins/Example.Orders/) | 从 NDJSON 逐行读取订单，记住已经处理的文件范围。 |
+| `lethewake-transform` | [状态码转换](samples/plugins/Example.Status/) | 将 `N`、`P`、`S` 分别转换成 `new`、`paid`、`shipped`。 |
+| `lethewake-sink` | [本地账本](samples/plugins/Example.Audit/) | 按订单号保存结果，遇到中断时可以查询原批次的写入凭据。 |
 
----
+第一次全量同步写入 5 张订单。追加另外 2 张后，执行一次增量同步，账本里应该有 7 张订单。再执行一次，没有新数据，账本仍然只有 7 张。你也可以在网页里配置这条管道，先预览转换结果，再执行同步。
 
-## 四、部署前准备
+**插件需要由部署方明确启用。** 将包的版本和摘要写入启用清单，重启宿主后生效。插件与宿主共用进程，请只加载受信任的本地包。旧配置迁移、操作命令、兼容范围和回退步骤见[插件使用与运维](docs/plugins/OPERATIONS.md)。
 
-### 1. 源数据库准备
+<a name="roadmap"></a>
 
-#### Oracle（MES / RPT）
+## 未来的扩展方向
 
-- **强烈建议连接 ADG 只读备库**（或 RPT 单表基表），避免全量同步冲击 MES 主库。
+希望以后换一套业务系统或分析库时，仍然能沿用现有的进度管理、对账和故障恢复流程。新增数据库时，会分别说明能从哪里读、能往哪里写，以及哪些操作可以自动恢复。
 
-- 最小权限账号只需目标表的 `SELECT` 权限；若希望使用最高效的 `ROWID` 物理块分片，可额外授予 `SELECT ON dba_extents` 与 `SELECT ON all_objects`（无此权限时自动降级为时间区间/主键区间并发分片）。
+**以下是候选方向，目前还不能直接使用，发布顺序和时间尚未确定。**
 
-- 若某核心表需要通过 **`OracleMlog` 实时捕获手工 SQL 改删**，由 DBA 在该基表创建轻量物化视图日志：
-  
-  ```sql
-  CREATE MATERIALIZED VIEW LOG ON MES.WORK_ORDER
-  WITH PRIMARY KEY, SEQUENCE INCLUDING NEW VALUES;
-  ```
-  
-  - 需授予同步账号对 `MLOG$_WORK_ORDER` 的 `SELECT` 权限；若开启 `PurgeOracleMlogAfterSync: true`，还需授予该日志表的 `DELETE` 权限。
+| 方向 | 希望解决的问题 |
+| --- | --- |
+| 更多数据源 | 考虑接入 PostgreSQL、SQL Server 等数据库，让这些系统里的业务表也能参与全量同步、增量读取和对账。 |
+| 更多写入目标 | 考虑支持 ClickHouse 等分析库。针对每个目标库分别验证批量写入、重复提交、更新删除和失败恢复，再说明它支持哪些操作。 |
+| 更多转换能力 | 在现有逐行变换的基础上，评估复杂字段拆分、数据质量规则和可复用的转换配置。 |
+| 更多增量读取方式 | 评估 MySQL binlog 等变更日志，让没有可靠更新时间列的表也能跟踪修改和删除。 |
 
-#### MySQL（WMS / OA）
+每种新数据库都要分别验证读取、写入、故障恢复和对账能力，验证通过后再加入支持列表。
 
-- 创建只读账号，授予目标表的 `SELECT` 权限及 `INFORMATION_SCHEMA` 只读元数据访问即可。
+<a name="screenshots"></a>
 
-### 2. Apache Doris 4.x 建表与宽表物化视图
+## 网页里可以做什么
 
-1. **ODS 事实大表**：必须建为 `UNIQUE KEY` + `Merge-on-Write`，并按**不可变创建时间**自动按天分区（**切勿用会修改的 `update_time` 当分区列**）。
-   - 可以先用 `lethewake describe --config <配置> --table <表名> --ddl` 自动生成标准 Doris 4.x 建表 SQL（自动把 Key 列排到最前），参考模板见 [configs/doris-4.0-ddl-template.sql](configs/doris-4.0-ddl-template.sql)。
-2. **DWS / ADS 业务宽表**：在 Doris 4.x 中创建分区对齐的异步物化视图（`REFRESH AUTO ON MANUAL`），将名称填入配置里的 `DownstreamMaterializedViews`，LetheWake 每次增量写入或分区自愈后会自动触发分区级增量刷新。
+下面几张截图使用同一组模拟数据，点击图片可以查看原图。
 
----
+| 同步管道 | 分区巡检 |
+| :---: | :---: |
+| [![同步管道列表，显示 6 条 Oracle 和 MySQL 管道的写入行数、执行状态和巡检结果](docs/screenshots/pipelines.jpg)](docs/screenshots/pipelines.jpg) | [![工单表的巡检记录，12 月 11 日相差 47 行，12 月 10 日已补数待复核](docs/screenshots/inspections.jpg)](docs/screenshots/inspections.jpg) |
 
-## 五、构建与打包
+| 宽表视图 | SVG 视觉元素库 |
+| :---: | :---: |
+| [![工单生产明细宽表的两张上游表、巡检状态和结果样本](docs/screenshots/wide-table.jpg)](docs/screenshots/wide-table.jpg) | [![控制台使用的品牌字标、任务状态、分区和数据同步图标](docs/screenshots/visuals.jpg)](docs/screenshots/visuals.jpg) |
 
-构建环境需要 **.NET 11 SDK**（生产目标 Linux 服务器如使用自包含包，则**无需安装任何运行时**）。
+1. 在**运行总览**中选择一张表，查看源端、Doris 和下游宽表的关系，按日期查看两边的行数和校验结果。
+2. 在**同步管道**中添加或编辑表配置，查看源表结构、样本和建议的 Doris 建表语句。
+3. 对选中的表执行全量、增量或只读巡检。发现差异时，先核对目标表和日期，再决定是否对当天补数。
+4. 在**宽表视图**中查看上游表和 SQL，部署、刷新物化视图，或执行已经配置好的 Doris 脚本。
+5. 从右上角打开任务、日志和配置，查看执行进度、取消任务、检查守护进程当前使用的配置版本。
+6. 从页脚打开 [SVG 视觉元素库](http://127.0.0.1:5080/visuals.html)，按用途查找和下载控制台使用的图标。图标、链路和分区图分别见 [symbols.svg](src/LetheWake.Host.Web/wwwroot/symbols.svg)、[visuals.js](src/LetheWake.Host.Web/wwwroot/visuals.js) 和 [visuals.css](src/LetheWake.Host.Web/wwwroot/visuals.css)。
 
-### 1. 交叉打包 Linux 服务器零依赖单文件包（推荐）
+控制台支持中文和英文，可以切换浅色和深色主题。页面资源随程序一起提供。**打开总览和查看管道列表不需要连接业务库。** 连接检测、读取表结构和样本、预览宽表结果以及执行同步时，程序会访问对应的数据库。
 
-可直接在 Windows 开发机或 Linux 构建机执行：
+## 如何把自己的表同步到 Doris
 
-```powershell
-# ① CLI / 守护进程（全量：Oracle + MySQL + Doris + SQLite，约 42.8 MB）
-dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-  -p:LetheWakeTargets=all -o artifacts/linux-x64-cli
+建议先拿一张可以重新生成的测试表试用。下面用示例中的工单表说明。一张表从哪里读、往哪里写、按什么方式同步，这些设置合在一起就是一条“管道”。
 
-# ② 双语 Web 运维控制台（全量，内置浅色/深色主题与全功能管理）
-dotnet publish src/LetheWake.Host.Web -c Release -r linux-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-  -p:LetheWakeTargets=all -o artifacts/linux-x64-web
+| 示例中的名称 | 在哪里使用 |
+| --- | --- |
+| `MES.WORK_ORDER` | 在 Oracle 中读取的源表 |
+| `ods_mes_work_order` | 在 Doris 中接收数据的目标表 |
+| `mes_work_order` | 在网页上选择管道，或在命令行填写 `--table` 时使用的名称 |
 
-# ③ 独立进程外看门狗（零数据库驱动、零 SQLite 原生库，独立于主进程运行）
-dotnet publish src/LetheWake.Host.Watchdog -c Release -r linux-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-  -o artifacts/linux-x64-watchdog
-```
+**已经在用旧版本的用户，请先阅读[升级和回退说明](deploy/UPGRADE.md)。** 新版会同时核对管道标识和表的映射。旧配置里的名称相同，并不能说明进度可以直接沿用。
 
-### 2. 按需裁剪 Target 打包
+1. **准备配置和连接。** 另外复制一份 [lethewake.sample.json](configs/lethewake.sample.json)，保留要试用的表和对应的数据源。示例中的连接串和 Doris 密码通过环境变量提供。只使用 Oracle 时，可以删去副本中的 MySQL 表和数据源，`check` 会检查配置里的所有数据源。
+2. **确认哪几列能确定一条记录。** 示例中用 `ORDER_ID` 标识工单，用创建时间 `CREATE_TIME` 按天分区，所以 Doris 里完整的键是 `(ORDER_ID, CREATE_TIME)`。请使用创建后不会再变化的分区列，`UPDATE_TIME` 留作读取增量使用。
+3. **确定要核对的内容。** 示例用 `QTY` 核对产量，用 `ORDER_ID` 和 `STATUS` 计算校验值。如果你关心的是手工修改过的其他字段，也要把相应的字段加入 `ChecksumColumns`。
+4. **查看样本并建表。** 在管道详情里检查列、日期、中文和小数精度，查看生成的建表语句，再到 Doris 中创建目标表。可以参考[工单表及异步物化视图示例](configs/doris-4.0-ddl-template.sql)。如果只试同步一张表，先在配置副本中清空 `DownstreamMaterializedViews` 和 `WideTables`，等建好视图再接入。
+5. **先执行一次全量同步。** 全量完成后，修改测试库里的一张工单，同时更新它的 `UPDATE_TIME`，再执行增量同步。到 Doris 中检查这张工单，确认修改后的内容已经写入。
+6. **试一次只读巡检。** 在测试库里选择最近几天创建的工单，只修改 `STATUS`，保留原来的 `UPDATE_TIME`。如果只读巡检报告了这一天的差异，可以在页面上单独重建当天的分区，再做一次巡检，检查这条差异是否已经消失。
 
-如果某台服务器只同步 MySQL → Doris 或只同步 Oracle → Doris，可用 `-p:LetheWakeTargets=...` 裁剪掉不需要的数据库驱动：
+**全量同步会按完整的键写入数据，目标表里多出来的行仍可能保留。** 如果源表里已经删除了一条记录，可以通过按日巡检找出差异，再重建对应分区。没有分区列的表会跳过按日巡检，需要另行核对。
 
-```powershell
-# 只含 Oracle -> Doris（不含 MySQL 源适配器）
-dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-  -p:LetheWakeTargets=oracle+doris -o artifacts/linux-x64-oracle
+### 也可以用命令行操作
 
-# 只含 MySQL -> Doris（彻底零 Oracle 驱动）
-dotnet publish src/LetheWake.Host.Cli -c Release -r linux-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-  -p:LetheWakeTargets=mysql+doris -o artifacts/linux-x64-mysql
-```
-
-> 若目标 Linux 服务器已安装 `.NET 11 Runtime`，可去掉 `--self-contained true` 打**依赖框架版**（全量约 20 MB，纯 MySQL→Doris 仅约 5 MB）。
-
----
-
-## 六、Linux 生产服务器部署指南
-
-### 第 1 步：规划目录并上传产物
+下面以 Bash 为例，假设已经把发布后的 `lethewake` 放到 `PATH` 中，并加载好连接环境变量。从源码运行时，可以把开头的 `lethewake` 换成 `dotnet run --project src/LetheWake.Host.Cli -c Release --no-build --`，配置文件请填写绝对路径。
 
 ```bash
-sudo mkdir -p /opt/lethewake /etc/lethewake /var/lib/lethewake /var/log/lethewake
+CFG=/etc/lethewake/lethewake.json
+TABLE=mes_work_order
+
+lethewake check --config "$CFG"
+lethewake describe --config "$CFG" --table "$TABLE" --ddl
+lethewake preview --config "$CFG" --table "$TABLE" --limit 20
 ```
 
-将 `artifacts/linux-x64-cli/*`、`artifacts/linux-x64-watchdog/*`（以及 `artifacts/linux-x64-web/*`）上传到 `/opt/lethewake/`，并赋执行权限：
+`describe --ddl` 只会把建表语句打印出来。确认目标表已经创建好，再按需分别执行下面的命令。
 
 ```bash
-chmod +x /opt/lethewake/lethewake /opt/lethewake/lethewake-watchdog /opt/lethewake/lethewake-web
+lethewake sync-full --config "$CFG" --table "$TABLE"
+lethewake sync-inc --config "$CFG" --table "$TABLE"
+lethewake inspect --config "$CFG" --table "$TABLE" --no-heal
+lethewake pending --config "$CFG" --table "$TABLE"
 ```
 
-### 第 2 步：配置凭据（推荐环境变量隔离，不明文落盘密码）
+`inspect --no-heal` 只检查差异。命令执行成功时也可能有不一致或跳过的分区，请看报告里的具体日期和原因。`pending` 可以查看未导入的旧进度、等待核实的写入批次和还没有完成的后续操作。
 
-创建 `/etc/lethewake/secrets.env` 并收紧权限为 `600`：
+## 同步过程中会发生什么
 
-```bash
-cat <<'EOF' | sudo tee /etc/lethewake/secrets.env > /dev/null
-MES_ORACLE_CONN=User Id=mes_ro;Password=YOUR_ORACLE_PWD;Data Source=10.0.0.10:1521/ORCL;
-WMS_MYSQL_CONN=Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=YOUR_MYSQL_PWD;
-DORIS_PASSWORD=YOUR_DORIS_PWD
-LETHEWAKE_ALERT_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY
-EOF
-sudo chmod 600 /etc/lethewake/secrets.env
+下面是当前版本的数据流。业务数据写入 Doris，SQLite 单独记录每批数据处理到了哪里。
+
+```mermaid
+flowchart LR
+    O[Oracle] --> L[LetheWake]
+    M[MySQL] --> L
+    L -->|Stream Load| D[Doris 基表]
+    D --> V[物化视图与宽表]
+    L <-->|批次与进度| S[(SQLite)]
 ```
 
-复制 [configs/lethewake.sample.json](configs/lethewake.sample.json) 到 `/etc/lethewake/lethewake.json`，将路径和环境变量名对齐：
+一张表可以分成很多批写入。假设前面几批都写完了，最后一批发送后网络断开，这时程序还不知道 Doris 有没有收到最后一批。每批发送前，LetheWake 都会记录这批数据的标签、范围、行数和摘要。下次运行时，程序会按原来的标签查询结果。即使 Doris 已经返回 `VISIBLE`，如果还核实不了写入行数，程序也会保留原来的同步进度。
 
-```json
+所有批次都已可见、行数吻合且没有过滤行后，程序会把新的同步进度、源端确认和下游刷新待办一起写入本机的 SQLite。假如这时程序退出了，下次启动同步时还会继续处理未完成的操作。多步 SQL 脚本执行到一半时，已经执行过的部分可能会产生重复结果，这种情况需要人工核实。
+
+修复分区时，程序先把当天的数据写进临时分区，核对临时分区和源端数据，确认一致后再替换正式分区。替换完成后还会重新检查正式分区。页面会保留修复前的差异，方便对照复核结果。
+
+## 仓库里包含什么
+
+| 内容 | 用途 |
+| --- | --- |
+| [命令行和守护进程](src/LetheWake.Host.Cli/) | 单次执行同步、预览、巡检，也可以定时运行 |
+| [网页控制台](src/LetheWake.Host.Web/) | 在浏览器中管理管道、查看差异和执行任务，前端使用原生 JavaScript 模块 |
+| [独立监控程序](src/LetheWake.Host.Watchdog/) | 读取心跳和任务进展，在主进程退出或长时间没有进展时告警 |
+| [数据结构和接口](src/LetheWake.Contracts/) | 定义源表、读取范围、同步进度、批次回执和恢复记录 |
+| [同步引擎](src/LetheWake.Core/) | 负责分片读写、对账、恢复和下游联动 |
+| [数据库适配器](src/Adapters/) | 连接 Oracle、MySQL、Doris 和本机 SQLite |
+| [插件宿主](src/LetheWake.PluginHost/) · [SDK](sdk/) | 加载已启用的包、隔离依赖，提供开发模板和合约测试 |
+| [测试代码](tests/LetheWake.Tests/) | 包含模拟源库、Doris 回执、分区修复和[进程重启测试](tests/LetheWake.RecoveryProbe/) |
+
+## 想了解实现，可以从哪里开始
+
+如果想看一次全量同步怎样接到增量同步，可以打开 [SyncEngineServiceTests.cs](tests/LetheWake.Tests/SyncEngineServiceTests.cs) 中第一个测试，在 [RunTableSyncAsync](src/LetheWake.Core/SyncEngineService.cs) 打一个断点。前面运行的 5 行工单示例就是这个测试。代码中经常出现的 `watermark` 指上一次已经确认的同步位置，可以是时间，也可以是日志序号。
+
+如果主要想修改页面，从 [index.html](src/LetheWake.Host.Web/wwwroot/index.html) 和 [app.js](src/LetheWake.Host.Web/wwwroot/app.js) 开始看。比如同一天两边行数相同，为什么总览仍然提示有差异，可以对照 [model.js](src/LetheWake.Host.Web/wwwroot/model.js) 和[前端测试](tests/web-console.test.mjs)。中英文文案在 [Localization](src/LetheWake.Core/Localization/) 中统一维护。
+
+如果想接入新的源库，可以先看 [`ISourceAdapter`](src/LetheWake.Contracts/Interfaces.cs) 和 [MySQL 的实现](src/Adapters/LetheWake.Sources.MySql/MySqlSourceAdapter.cs)。数据库驱动和连接逻辑放在适配器里。同步引擎只依赖 Contracts，通过 `SplitSpec` 描述要读取的范围，具体 SQL 由 [Translation](src/LetheWake.Core/Translation/) 中的方言生成器输出。依赖关系和 SQL 的范围有专门的[架构测试](tests/LetheWake.Tests/ArchitectureTests.cs)。
+
+开发外置组件时，从[共享接口](src/LetheWake.Contracts/Plugins/V1/PluginContracts.cs)和[可选能力](src/LetheWake.Contracts/Plugins/V1/OptionalCapabilities.cs)开始。写入端通过 `ISinkConnector` 提供批次编码、写入和原标签查证。已有的 [`IDorisSink`](src/LetheWake.Contracts/Interfaces.cs) 仍可注入。一个目标能接收数据，并不意味着它支持原子替换分区或刷新物化视图。网页和命令行会按实际能力判断哪些操作可用。
+
+<details>
+<summary>举个例子，工单数量和产量都一样，程序怎么发现状态变了？</summary>
+
+假设源端与 Doris 各有 100 张工单，总产量都是 500，但包含工单状态的哈希不同。把下面的方法加入 [`PartitionDifferTests`](tests/LetheWake.Tests/PartitionDifferTests.cs) 类，就可以试试这种情况。
+
+```csharp
+[Fact]
+public void Diff_DetectsChangedStatusWhenTotalsMatch()
 {
-  "ProjectName": "factory-doris-sync",
-  "Language": "zh-CN",
-  "StateDbPath": "/var/lib/lethewake/lethewake.state.db",
-  "Sources": {
-    "mes_oracle": {
-      "Kind": "Oracle",
-      "ConnectionStringEnv": "MES_ORACLE_CONN",
-      "FetchSizeBytes": 4194304,
-      "CommandTimeoutSeconds": 300
-    },
-    "wms_mysql": {
-      "Kind": "MySql",
-      "ConnectionStringEnv": "WMS_MYSQL_CONN",
-      "CommandTimeoutSeconds": 300
-    }
-  },
-  "Doris": {
-    "FeHttpEndpoints": "http://10.0.0.30:8030",
-    "BeHttpEndpoints": "http://10.0.0.31:8040,http://10.0.0.32:8040",
-    "DirectToBe": true,
-    "QueryHost": "10.0.0.30",
-    "QueryPort": 9030,
-    "Database": "ods_mfg",
-    "Username": "root",
-    "PasswordEnv": "DORIS_PASSWORD",
-    "Compression": "Zstd",
-    "MaxRetries": 3,
-    "HttpTimeoutSeconds": 300
-  },
-  "Inspection": {
-    "HotWindowDays": 7,
-    "AutoHealOnMismatch": true,
-    "RefreshMvAfterHeal": true
-  },
-  "Alerts": {
-    "Channel": "WeCom",
-    "WebhookUrlEnv": "LETHEWAKE_ALERT_WEBHOOK",
-    "NotifyOnSyncFailure": true,
-    "NotifyOnInspectionMismatch": true
-  },
-  "Logging": {
-    "LogDirectory": "/var/log/lethewake",
-    "MaxFileBytes": 10485760,
-    "RetainedFiles": 10
-  },
-  "Tables": [
-    {
-      "Name": "mes_work_order",
-      "SourceName": "mes_oracle",
-      "SourceSchema": "MES",
-      "SourceTable": "WORK_ORDER",
-      "TargetTable": "ods_mes_work_order",
-      "Columns": [],
-      "PrimaryKeys": ["ORDER_ID"],
-      "PartitionColumn": "CREATE_TIME",
-      "UpdateTimeColumn": "UPDATE_TIME",
-      "IncrementalStrategy": "UpdateTime",
-      "ChecksumNumericColumn": "QTY",
-      "ChecksumColumns": ["ORDER_ID", "STATUS"],
-      "Parallelism": 8,
-      "WriteParallelism": 4,
-      "BatchRowCount": 50000,
-      "MaxBatchBytes": 33554432,
-      "LookbackSeconds": 120,
-      "DownstreamMaterializedViews": ["dws_mes_order_wide"]
-    }
-  ]
+    var day = new DateOnly(2026, 12, 1);
+    var source = new PartitionFingerprint(day, 100, 500m, HashChecksum: 101);
+    var target = new PartitionFingerprint(day, 100, 500m, HashChecksum: 102);
+
+    var diff = Assert.Single(PartitionDiffer.Diff([source], [target]));
+
+    Assert.Equal(day, diff.PartitionDay);
+    Assert.Equal("HashChecksumMismatch", diff.Reason);
 }
 ```
 
-> **提示**：`Columns` 留空 `[]` 时会自动通过 `DescribeTableAsync` 探测源表全部列；如需防源表被他人偷偷改结构，可在探测后把指纹填入 `"ExpectedSchemaFingerprint": "<sha256>"`。
+```bash
+dotnet test tests/LetheWake.Tests -c Release --filter "FullyQualifiedName~PartitionDifferTests"
+```
 
-### 第 3 步：首次上线 5 步联调验证
+加上这个用例后，预期有 **2 个测试通过**。`101` 和 `102` 代表两边已经算好的哈希。把两者改成相同的值再运行，`Assert.Single` 就会失败，因为没有检测到差异。恢复原值后测试会再次通过。
 
-加载凭据环境变量后，按顺序执行 5 条命令完成首次安全初始化：
+想追到哈希的来源，可以从[示例配置](configs/lethewake.sample.json)中的 `ChecksumColumns` 读到[分区指纹 SQL 生成器](src/LetheWake.Core/Translation/FingerprintSqlWriter.cs)。
+
+</details>
+
+<details>
+<summary>按功能查找对应的实现和测试</summary>
+
+| 想了解什么 | 实现 | 配套测试 |
+| --- | --- | --- |
+| 换了目标表，为什么要重新初始化？ | [管道身份与映射](src/LetheWake.Core/Planning/TablePlan.cs) | [PipelineStateTests](tests/LetheWake.Tests/PipelineStateTests.cs) |
+| 一批写完，另一批还在执行，会发生什么？ | [批次传输与确认](src/LetheWake.Core/Pipeline/TransferPipeline.cs) | [BatchSafetyTests](tests/LetheWake.Tests/BatchSafetyTests.cs) |
+| 怎样发现工单状态悄悄变了？ | [分区差异判断](src/LetheWake.Core/PartitionDiffer.cs) | [PartitionDifferTests](tests/LetheWake.Tests/PartitionDifferTests.cs) |
+| 替换分区时断线了，如何恢复？ | [分区修复](src/LetheWake.Core/Reconciliation/PartitionRepair.cs) | [PartitionRecoveryTests](tests/LetheWake.Tests/PartitionRecoveryTests.cs) |
+| 基表已写入，刷新视图前进程退出了怎么办？ | [持久化待办与补偿](src/LetheWake.Core/Recovery/DownstreamWork.cs) | [ProcessRecoveryTests](tests/LetheWake.Tests/ProcessRecoveryTests.cs) |
+| 在哪里修改控制台的差异展示？ | [前端状态判断](src/LetheWake.Host.Web/wwwroot/model.js) · [总览](src/LetheWake.Host.Web/wwwroot/overview.js) | [Web 控制台测试](tests/web-console.test.mjs) |
+
+</details>
+
+### 如何运行测试
+
+前面的同步示例只运行了一个测试。需要检查整个项目时，在源码目录中运行下面两条命令。部分 .NET 测试会在本机临时启动 HTTP 服务。网页测试需要 Node.js，直接运行即可，不需要安装 npm 包。
 
 ```bash
-set -a && source /etc/lethewake/secrets.env && set +a
-export TZ=Asia/Shanghai
-
-# 1. 验证 Oracle / MySQL / Doris 连通性
-/opt/lethewake/lethewake check --config /etc/lethewake/lethewake.json
-
-# 2. 探测源表结构、生成指纹并打印可直接执行的 Doris 4.x 建表 DDL
-/opt/lethewake/lethewake describe --config /etc/lethewake/lethewake.json --table mes_work_order --ddl
-
-# （在 Doris 中执行上面打印的 CREATE TABLE 语句及异步物化视图 DDL）
-
-# 3. 样本预览 20 行，核对日期、数值、中文与控制符编码无误
-/opt/lethewake/lethewake preview --config /etc/lethewake/lethewake.json --table mes_work_order --limit 20
-
-# 4. 执行并发全量初始化（千万级表推荐 Parallelism=8, WriteParallelism=4, DirectToBe=true）
-/opt/lethewake/lethewake sync-full --config /etc/lethewake/lethewake.json --table mes_work_order
-
-# 5. 验证增量同步与热分区巡检对账
-/opt/lethewake/lethewake sync-inc --config /etc/lethewake/lethewake.json --table mes_work_order
-/opt/lethewake/lethewake inspect  --config /etc/lethewake/lethewake.json --table mes_work_order --heal
+dotnet test LetheWake.slnx -c Release
+node --test tests/web-console.test.mjs
 ```
 
-### 第 4 步：配置 `systemd` 后台常驻 + 独立进程外崩溃/持续告警
+如果想了解程序在写入后突然退出会怎么样，可以看[进程恢复测试](tests/LetheWake.Tests/ProcessRecoveryTests.cs)。测试会在指定步骤结束专门启动的子进程，再用同一份 SQLite 状态库重新启动。远端写入和刷新结果由测试程序模拟。
 
-使用仓库自带的 4 个解耦 `systemd` 单元模板（主进程与告警看门狗彻底进程隔离，**哪怕主进程 OOM 被内核 `SIGKILL` 杀掉，告警依然持续推送直到恢复**）：
+<details>
+<summary>使用 Docker 在本机启动 MySQL 8.4 和 Doris 4.1.3</summary>
+
+仓库提供了[本地 Docker Compose 配置](deploy/docker-compose.synthetic.yml)。它只启动两个数据库服务。试跑真实同步还需建表、准备样本数据并调整连接地址。默认映射端口为 MySQL `13306`、Doris FE HTTP `18030`、BE HTTP `18040` 和查询端口 `19030`。
 
 ```bash
-sudo cp deploy/lethewake.service /etc/systemd/system/
-sudo cp deploy/lethewake-notify@.service /etc/systemd/system/
-sudo cp deploy/lethewake-watchdog.service /etc/systemd/system/
-sudo cp deploy/lethewake-watchdog.timer /etc/systemd/system/
-sudo chmod +x /opt/lethewake/lethewake-watchdog
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now lethewake
-sudo systemctl enable --now lethewake-watchdog.timer
-
-# 查看主守护进程状态、看门狗定时器与实时日志
-sudo systemctl status lethewake
-sudo systemctl list-timers lethewake-watchdog.timer
-sudo journalctl -u lethewake -f
-```
-
-**告警与日志去向说明**：
-- **滚动文件日志**：主进程写入 `/var/log/lethewake/lethewake.log`（含完整异常堆栈与 Webhook 失败记录），看门狗写入 `lethewake-watchdog.log`，Web 写入 `lethewake-web.log`。
-- **进程外崩溃瞬报**：`lethewake.service` 异常退出超过重试上限后由 `systemd` 自动拉起 `lethewake-notify@lethewake.service`，抓取 `journalctl` 最后 30 行并调用 `lethewake-watchdog notify-crash` 推送。
-- **进程外持续复报与恢复通知**：`lethewake-watchdog.timer` 每分钟独立检查心跳文件与 PID 存活状态；一旦主进程死亡、假死或连续失败，按 `Watchdog.RepeatAlertIntervalSeconds`（默认 600 秒）持续复报，恢复后自动推送恢复通知；健康时可选 Ping 外部 `DeadMansSwitchUrlEnv` 防整机断网。
-
-### 第 5 步：部署双语 Web 运维控制台（`lethewake-web`）
-
-Web 控制台与守护进程共享配置、SQLite 状态库、心跳文件和日志目录（通过表级文件互斥锁安全防冲突），零外部 CDN 依赖（断网内网开箱即用）：
-
-```bash
-set -a && source /etc/lethewake/secrets.env && set +a
-/opt/lethewake/lethewake-web --config /etc/lethewake/lethewake.json --urls http://0.0.0.0:5080
-```
-
-打开浏览器访问 `http://<server-ip>:5080/`，涵盖 5 大功能页：
-- **运行总览**：主守护进程实时心跳/看门狗状态灯、一键检测 Oracle/MySQL/Doris 连通性与延迟、一键发送测试告警、核心 KPI 与 4 步上线引导；
-- **同步管道**：按源库/关键词搜索、全库批量增量/只读巡检、可视化表单**新增/编辑/删除同步表**（原子写回配置）、分层操作菜单（增量、巡检自愈、只读巡检、单分区日期选择器补数、手动刷新下游物化视图、一键复制/下载 Doris DDL、表格化样本预览、带二次确认的全量同步）；
-- **同步与巡检历史**：按表和失败状态筛选，点击行滑出详情抽屉查看完整报错与逐分区差异明细（支持在差异分区旁一键补数）；
-- **实时日志与看门狗**：切换查看主进程/看门狗/Web 日志、按 ERROR 过滤与关键词搜索、立即执行 Watchdog 检查；
-- **后台任务中心 & 系统配置**：右上角实时查看执行中任务并支持**中途取消**；系统配置页脱敏展示全部源库/Doris/告警/看门狗配置（绝不回显明文密码）。
-
-> **安全建议**：生产环境建议仅监听 `127.0.0.1:5080`，并在前侧通过 Nginx 挂载内网鉴权或 HTTPS 访问。
-
----
-
-## 七、Windows 服务器部署
-
-1. 在本地或构建机打 `win-x64` 包：
-   
-   ```powershell
-   dotnet publish src/LetheWake.Host.Cli -c Release -r win-x64 --self-contained true `
-     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:PublishReadyToRun=false `
-     -p:LetheWakeTargets=all -o artifacts/win-x64-cli
-   ```
-
-2. 使用 [deploy/install-windows-service.ps1](deploy/install-windows-service.ps1) 或 NSSM / Windows 任务计划程序托管 `lethewake.exe daemon --config ...`。
-
----
-
-## 八、CLI、Watchdog 与 Web API 速查
-
-### CLI 命令（`lethewake`）
-
-```text
-lethewake check     --config <路径> [--lang zh-CN|en-US]
-lethewake describe  --config <路径> [--table <表名>] [--ddl] [--lang zh-CN|en-US]
-lethewake preview   --config <路径> [--table <表名>] [--limit 20] [--lang zh-CN|en-US]
-lethewake sync-full --config <路径> [--table <表名>] [--lang zh-CN|en-US]
-lethewake sync-inc  --config <路径> [--table <表名>] [--lang zh-CN|en-US]
-lethewake inspect   --config <路径> [--table <表名>] [--heal | --no-heal] [--lang zh-CN|en-US]
-lethewake daemon    --config <路径> [--table <表名>] [--interval-seconds 60] [--inspect-minutes 30] [--lang zh-CN|en-US]
-```
-
-**标准退出码**：`0` 成功 · `1` 执行失败 · `2` 参数或配置错误 · `130` Ctrl+C 取消。
-
-### 独立看门狗命令（`lethewake-watchdog`）
-
-```text
-lethewake-watchdog check        --config <路径> [--lang zh-CN|en-US]
-lethewake-watchdog daemon       --config <路径> [--interval-seconds 60] [--lang zh-CN|en-US]
-lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--reason <原因>] [--log-tail-lines 30]
-```
-
-### Web 控制台核心 REST API
-
-| 接口 | 说明 |
-| --- | --- |
-| `GET /api/overview` | 运行总览 KPI、编译目标与主守护进程心跳/看门狗状态 |
-| `GET /api/config/sanitized` | 脱敏系统配置（隐藏一切明文密码） |
-| `POST /api/check` | 实时检测全部源库与 Doris 连通性及延迟 |
-| `GET/POST/PUT/DELETE /api/tables` | 同步表清单查询与可视化增删改（原子写回 JSON） |
-| `GET /api/tables/{name}/describe` · `preview` | 探测列映射/指纹/Doris DDL 与表格化样本预览 |
-| `POST /api/tasks/run` · `GET /api/tasks` · `POST /api/tasks/{id}/cancel` | 启动可取消的后台同步/巡检/单分区补数/刷新 MV 任务 |
-| `GET /api/history/sync` · `inspect` | 同步历史与巡检差异记录（支持按表与失败过滤） |
-| `GET /api/logs` | 在线查看主进程 / 看门狗 / Web 日志（支持级别与关键词过滤） |
-| `POST /api/watchdog/check` · `POST /api/alerts/test` | 执行 Watchdog 状态自检与发送测试 Webhook 告警 |
-| `GET/POST/PUT/DELETE /api/wide-tables` | 管理 Doris 4.x 宽表视图（异步物化视图 `AsyncMv` 与多步 Doris SQL `SqlScript`） |
-| `GET /api/wide-tables/{name}/ddl` · `POST .../deploy` · `.../run` | 生成 Doris 4.x 建视图 DDL、一键部署到 Doris、触发刷新并查询集群实时 `mv_infos` 状态 |
-
----
-
-## 九、本地开发与测试
-
-```powershell
-# 全量编译与单元测试（含架构门禁、SQL 翻译防注入、双语对齐与 20k/100k 全栈合成库 E2E）
-dotnet build LetheWake.slnx
-dotnet test LetheWake.slnx
-
-# （可选）拉起本地 Docker MySQL 8.4 + Doris 4.1.3 合成环境
 docker compose -f deploy/docker-compose.synthetic.yml up -d
 ```
 
----
+</details>
 
-## 十、常见问题排查（FAQ）
+## 部署和日常使用
 
-1. **Linux 上增量总是差 8 小时或漏最近几小时数据**
-   - 检查 Linux 服务器时区是否默认 `UTC`，务必在 `systemd` 或 shell 中设置 `TZ=Asia/Shanghai`，保持与厂区 Oracle `DATE` 墙上时间一致。
-2. **报错 `target_busy`**
-   - 说明同一张表当前已有另一轮同步或巡检正在持有互斥锁（位于 `<StateDbPath 目录>/.lethewake.locks/`）；待前序任务完成即可，或检查是否有异常挂起进程。
-3. **报错 `source_schema_changed`**
-   - 源表结构发生了增删改列，与记录的 SHA-256 指纹不符。先执行 `lethewake describe --table <表名>` 核对变更，在 Doris 同步加列后更新 `ExpectedSchemaFingerprint` 再恢复同步。
-4. **千万行全量怎么压出最高吞吐**
-   - 配置 `DirectToBe: true`（填入 `BeHttpEndpoints` 绕过 FE `307` 转发）、`Compression: "Zstd"`、`Parallelism: 8`、`WriteParallelism: 4`、`BatchRowCount: 50000~100000`。
-5. **Oracle 宽精度 `NUMBER(38)` 字段会溢出吗？**
-   - 不会。Oracle 适配器遇到超出 C# `decimal` 28 位精度的列会自动回退为 `OracleDecimal` 精确字符串透传。
+如果只在本机偶尔同步一次，直接用前面的命令即可。需要长期定时运行时，再单独启动守护进程。沿用前面 Bash 里的配置文件路径和管道名称，下面的命令把增量同步间隔设为 60 秒，巡检间隔设为 30 分钟。
+
+```bash
+lethewake daemon --config "$CFG" --table "$TABLE" --interval-seconds 60 --inspect-minutes 30
+```
+
+省略 `--table` 会处理配置中的所有表，请先逐表完成初始化。`HotWindowDays` 默认检查包含今天在内的 7 天。需要轮流检查更早的数据时，填写 `ColdStartDay` 和每轮检查的天数 `ColdDaysPerRun`。检查到最近的日期后，会从原来的起点重新开始。
+
+使用控制台和守护进程管理同一批表时，请让两个程序读取同一份配置，并把 `StateDbPath` 和 `Logging.LogDirectory` 填写成绝对路径。共享状态目录的进程可以避免同时写入同一张目标表，使用独立状态目录的两台机器无法通过这把锁协调写入。
+
+在页面上保存配置后，守护进程会在下一轮开始时检查新版本。如果修改了项目名、状态库路径、心跳路径或日志设置，请按页面提示重启。
+
+**第一次接入自己的库时，建议先保留只读巡检和源日志。** 确认补数结果符合预期后，再考虑启用自动修复。下面各项可以单独展开查看。已有环境的迁移、回放和回退步骤见[升级指南](deploy/UPGRADE.md)。
+
+<details>
+<summary>连接配置和第一次同步的起点</summary>
+
+| 配置项 | 如何填写 |
+| --- | --- |
+| `Sources` | Oracle 和 MySQL 分别通过 `MES_ORACLE_CONN`、`WMS_MYSQL_CONN` 读取连接串。`check` 会检查配置中的所有源。 |
+| `Doris` | 填写 FE HTTP 地址、查询主机和端口、库名及专用账号。密码通过 `DORIS_PASSWORD` 提供。直连 BE 时还需填写 `BeHttpEndpoints`，保留 FE 地址供查证。 |
+| `ProjectName`、`PipelineId` | 选定后保持稳定。改展示名时保留原 ID。多个地址指向同一实例时，明确配置源 `InstanceId` 和目标 `ClusterId`。 |
+| `Limits` | 在同一状态目录内协调并发管道数、单源读取和写入并发。缓冲预算按批量估算，实际内存还包括驱动、压缩和运行时开销。 |
+| `PrimaryKeys`、`PartitionColumn` | 使用可证明唯一的键。按天分区时选不可变的创建时间，并纳入实际投影。示例完整目标键为 `(ORDER_ID, CREATE_TIME)`。 |
+| `Columns`、`UpdateTimeColumn` | 空列清单会探测全部列。指定投影时需包含完整键，按时间增量还需包含更新时间列。 |
+| `ChecksumColumns`、`ChecksumNumericColumn` | 选择能识别业务变化的列。非空分区修复至少需要一种校验值。只比较行数无法发现等行数改值。 |
+| `DownstreamMaterializedViews`、`WideTables` | 首次只验证基表时，清空尚未部署的下游引用和对应宽表配置。联动前先在 Doris 创建并核对目标视图。 |
+
+源账号需要读表和读取相关元数据的权限。Oracle 可使用 `ROWID` 物理块分片，字典权限不足时依次尝试时间区间、数值主键区间或全表扫描。Doris 账号按用途配置导入、查询、分区操作和视图权限。
+
+`Initialization` 只在没有兼容进度时生效。成功完成的空表全量也会记录起点。
+
+| 策略 | 适用情况 |
+| --- | --- |
+| `RequireFull` | 默认。先执行 `sync-full`，再启动增量。 |
+| `FromTime` | 已有历史数据，使用带时区偏移的 `InitialTime` 指定时间起点。 |
+| `FromNow` | 只接收从首次捕获的源库时间开始的变化。重启后沿用已保存的起点。 |
+| `FromSequence` | Oracle 日志增量。`InitialSequence` 是已处理的最后序号，从其后开始读取。 |
+
+</details>
+
+<details>
+<summary>Oracle 变更日志与删除处理</summary>
+
+`UpdateTime` 适合每次变更都可靠更新同一时间列的表。回溯窗口之外的迟交事务、未更新时间的人工改数和物理删除可能漏过，需通过历史巡检或日志补足。
+
+`OracleMlog` 按序号有界读取日志，按完整目标键处理更新和删除。假设源主键为 `ORDER_ID`，`CREATE_TIME` 是主键之外的不可变分区列，可由 DBA 核对后创建以下日志。
+
+```sql
+CREATE MATERIALIZED VIEW LOG ON MES.WORK_ORDER
+WITH PRIMARY KEY, SEQUENCE (CREATE_TIME) INCLUDING NEW VALUES;
+```
+
+设置 `OracleMlogTable` 并核实已消费序号。长事务、回滚和跨表取号可能产生序号缺口，遇到缺口会暂停推进和清理。只有确认日志独占且可以回放后，才考虑同时开启 `DedicatedOracleMlog` 和 `PurgeOracleMlogAfterSync`。详见[日志试点与回退条件](deploy/UPGRADE.md)。
+
+</details>
+
+<details>
+<summary>发布程序、Linux 服务与 Windows 托管</summary>
+
+### 发布程序
+
+从仓库根目录用 PowerShell 发布。以下命令生成 Linux x64 自包含包。目标机无需单独安装 .NET，仍需 ICU、时区数据和系统原生库。Web 包还需保留 `wwwroot/`。
+
+```powershell
+$publish = @(
+    '-c', 'Release', '-r', 'linux-x64', '--self-contained', 'true',
+    '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
+    '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:PublishReadyToRun=false'
+)
+dotnet publish src/LetheWake.Host.Cli @publish -p:LetheWakeTargets=all -o artifacts/linux-x64-cli
+dotnet publish src/LetheWake.Host.Web @publish -p:LetheWakeTargets=all -o artifacts/linux-x64-web
+dotnet publish src/LetheWake.Host.Watchdog @publish -o artifacts/linux-x64-watchdog
+```
+
+CLI 和 Web 的 `LetheWakeTargets` 可改为 `mysql+doris` 或 `oracle+doris`。前者不打包 Oracle 驱动，后者不打包 MySQL 源适配器，但保留 Doris 查询所需的 MySqlConnector。Watchdog 无数据库适配器依赖。
+
+### Linux
+
+将三个发布目录中的文件复制到 `/opt/lethewake/`。若部署 Web，同时复制完整的 `wwwroot/`。给已部署的程序添加执行权限，并让运行账号能够读取配置、写入状态和日志目录。通过 Web 保存配置还需要配置目录的写权限。
+
+| 路径 | 用途 |
+| --- | --- |
+| `/etc/lethewake/lethewake.json` | 由[示例配置](configs/lethewake.sample.json)复制并调整 |
+| `/etc/lethewake/secrets.env` | 服务读取的环境变量文件，限制为运行账号可读，权限 `600` |
+| `/var/lib/lethewake/lethewake.state.db` | `StateDbPath`，其目录同时存放锁文件和默认心跳文件 |
+| `/var/log/lethewake` | `Logging.LogDirectory`，分别记录主程序、Web 和 Watchdog 日志 |
+
+环境文件示例如下。按实际使用的源填写，连接串整体加引号，避免 Bash 把空格和分号解释为命令分隔。告警默认关闭，启用时设置 `Alerts.Channel`（如 `WeCom`、`DingTalk` 或 `Feishu`）并通过 `WebhookUrlEnv` 指定环境变量。
+
+```bash
+MES_ORACLE_CONN='User Id=mes_ro;Password=<替换>;Data Source=10.0.0.10:1521/ORCL;'
+WMS_MYSQL_CONN='Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=<替换>;'
+DORIS_PASSWORD='<替换>'
+LETHEWAKE_ALERT_WEBHOOK='<替换>'
+```
+
+手动操作时，以能读取该文件的账号运行。时区应与源数据的业务时钟一致。下例在程序目录启动 Web，仅监听本机回环地址。远程访问时通过部署环境的鉴权代理转发。
+
+```bash
+cd /opt/lethewake
+export PATH="$PWD:$PATH"
+export TZ=Asia/Shanghai
+set -a
+source /etc/lethewake/secrets.env
+set +a
+./lethewake-web --config /etc/lethewake/lethewake.json --urls http://127.0.0.1:5080
+```
+
+**启用 systemd 前，先完成配置内所有表的初始化，停止手动运行的守护进程。** [主服务](deploy/lethewake.service)没有限定单表，使用 60 秒同步间隔和 30 分钟巡检间隔。以下命令在含 `deploy/` 的目录执行。
+
+```bash
+sudo cp deploy/lethewake.service deploy/lethewake-notify@.service \
+  deploy/lethewake-watchdog.service deploy/lethewake-watchdog.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lethewake.service lethewake-watchdog.timer
+sudo systemctl status lethewake.service
+sudo systemctl list-timers lethewake-watchdog.timer
+sudo journalctl -u lethewake.service -f
+```
+
+[定时器](deploy/lethewake-watchdog.timer)每分钟触发一次[独立检查](deploy/lethewake-watchdog.service)。[故障通知单元](deploy/lethewake-notify@.service)在主服务进入失败状态时读取最近 30 行服务日志并调用 `notify-crash`。这些单元不包含 Web 服务。
+
+### Windows
+
+把发布参数中的 `linux-x64` 换为 `win-x64`，并使用单独的输出目录。通过任务计划程序或 NSSM 托管常驻进程。[install-windows-service.ps1](deploy/install-windows-service.ps1) 只检查可执行文件并打印建议命令，实际注册由托管工具完成。
+
+```powershell
+C:\opt\lethewake\lethewake.exe daemon --config C:\opt\lethewake\lethewake.json --interval-seconds 60 --inspect-minutes 30
+```
+
+</details>
+
+<details>
+<summary>CLI、Watchdog 命令与 Web API</summary>
+
+### CLI 和 Watchdog
+
+CLI 可加 `--lang zh-CN` 或 `--lang en-US`。退出码 `0` 表示执行成功，`1` 表示执行失败，`2` 表示参数或配置错误，`130` 表示取消。**巡检成功仍可能有差异或跳过项**，应读取报告中的差异数和复核结果。
+
+```text
+lethewake check          --config <路径>
+lethewake describe       --config <路径> [--table <表名>] [--ddl]
+lethewake preview        --config <路径> [--table <表名>] [--limit 20]
+lethewake sync-full      --config <路径> [--table <表名>]
+lethewake sync-inc       --config <路径> [--table <表名>]
+lethewake inspect        --config <路径> [--table <表名>] [--no-heal | --heal]
+lethewake pending        --config <路径> [--table <表名>]
+lethewake confirm-script --config <路径> --table <表名> --operation <操作ID> --mapping <映射指纹> --confirm-applied
+lethewake daemon         --config <路径> [--table <表名>] [--interval-seconds 60] [--inspect-minutes 30]
+
+lethewake-watchdog check        --config <路径>
+lethewake-watchdog daemon       --config <路径> [--interval-seconds 60]
+lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--reason <原因>] [--log-tail-lines 30]
+```
+
+### Web API
+
+| 用途 | 接口 |
+| --- | --- |
+| 总览与配置 | `GET /api/overview`、`GET /api/config/sanitized` |
+| 连通性、监控与告警 | `POST /api/check`、`POST /api/watchdog/check`、`POST /api/alerts/test` |
+| 管道管理 | `GET /api/tables`、`POST /api/tables`、`PUT /api/tables/{name}`、`DELETE /api/tables/{name}` |
+| 结构与样本 | `GET /api/tables/{name}/describe`、`GET /api/tables/{name}/preview` |
+| 后台任务 | `POST /api/tasks/run`、`GET /api/tasks`、`POST /api/tasks/{taskId}/cancel` |
+| 人工确认 | `POST /api/tables/{name}/pending/{id}/confirm-script`，请求体为 `{"mappingHash":"<当前映射指纹>","confirmedApplied":true}` |
+| 同步和巡检历史 | `GET /api/history/sync?onlyFailed=true`、`GET /api/history/inspect?onlyMismatch=true`，均支持 `table` 和 `limit` |
+| 日志 | `GET /api/logs`，支持 `source`、`level`、`search` 和 `lines` |
+| 宽表管理 | `GET /api/wide-tables`、`POST /api/wide-tables`、`PUT /api/wide-tables/{name}`、`DELETE /api/wide-tables/{name}` |
+| 宽表定义与预览 | `GET /api/wide-tables/{name}/ddl`、`GET /api/wide-tables/{name}/preview` |
+| 部署与执行 | `POST /api/wide-tables/{name}/deploy`、`POST /api/wide-tables/{name}/run` |
+| 宽表状态与历史 | `GET /api/wide-tables/doris-status`、`GET /api/history/wide-tables?name={name}` |
+
+向 `POST /api/tasks/run` 提交单表只读巡检的请求体如下。返回 `202` 表示任务已受理，完成情况通过 `GET /api/tasks` 查询。
+
+```json
+{
+  "action": "inspect-readonly",
+  "tableName": "mes_work_order"
+}
+```
+
+</details>
+
+<details>
+<summary>按错误码排查同步与恢复问题</summary>
+
+先执行 `lethewake pending --config <配置路径>` 查看未导入的旧进度、当前映射、未结批次和待办。保留原始标签与状态库，按失败阶段排查。
+
+| 现象或错误码 | 下一步 |
+| --- | --- |
+| `initialization_required` | 核对当前源和目标。新表先初始化，旧表先查[迁移条件](deploy/UPGRADE.md)。 |
+| `load_pending`、`load_count_unverified` | 按原标签核对状态和行数。要从 Doris 历史补查行数，需事先开启 BE 记录、确认 FE 采集和权限，并设置 `Doris.ReadStreamLoadHistory=true`。历史可能延迟到达。 |
+| `mapping_has_unfinished_work` | 恢复原配置核实批次和待办，结清后再变更映射。 |
+| `manual_review_required` | 逐条核实下游脚本是否完整应用。仅在确认后执行 `confirm-script`，该操作只登记结果。 |
+| `target_busy`、`budget_busy` | 查看同一状态目录内的任务，等待占用者完成。锁文件会保留，不能根据文件存在与否判断进程是否仍在运行。 |
+| `source_schema_changed` | 用 `describe` 对照列、精度、标度和目标 DDL。修改 `ExpectedSchemaFingerprint` 无法覆盖已有进度中的结构校验。 |
+| `mlog_sequence_gap` | 等待未提交事务完成后复查。永久缺口需先对账，确认可回放范围后重建受影响数据。 |
+| 有心跳但任务长期不动 | 查看活动表、阶段和最后进展时间。`HeartbeatIntervalSeconds` 默认 10 秒，心跳过期阈值 300 秒，任务无进展阈值 600 秒。 |
+| 日期偏移或增量漏数 | 对照源库业务时间、主机时区、时间列精度和回溯窗口。特别检查 Oracle `DATE` 的时间含义。 |
+
+> 回退 SQLite 只能恢复本地进度。远端已写入的行、已替换的分区和已清理的日志需要单独核对。按[回退步骤](deploy/UPGRADE.md)确认可恢复位置后再重启。
+
+</details>
+
+<details>
+<summary>性能参考与测试条件</summary>
+
+时间增量、Oracle 日志增量、按日巡检和分区修复已经在本机隔离的 MySQL 8.4、Oracle Free 和 Doris 4.1.3 环境中使用测试数据验证。下面的吞吐量只测量 MySQL 到 Doris 这条路径。
+
+2026-12-13 在同机隔离的 MySQL 8.4 与 Doris 4.1.3 单副本环境测试。全量数据为 1,000 万行、3 列，4 路读取、2 路写入，每批最多 5 万行或 8 MiB，Zstd 压缩，直连 BE。计时覆盖引擎同步，不含造数和结果核验。
+
+| 场景 | 耗时 | 吞吐量 | 单批 PUT P95 | 峰值工作集 |
+| --- | ---: | ---: | ---: | ---: |
+| 常规全量，两次测量 | 12.24–12.95 秒 | 77.2–81.7 万行/秒 | 139–159 毫秒 | 113.8–114.5 MiB |
+| 写端每批额外延迟 100 毫秒 | 20.90 秒 | 47.9 万行/秒 | 218 毫秒 | 112.5 MiB |
+
+双表并发测试每表初始化 10 万行，随后每轮每表更新 5,000 行。600 轮约 9 分钟，轮末未结批次和待办均为 0，两张表最终逐行哈希一致。生产容量需要用实际行宽、网络、并发和副本数重新测量。
+
+</details>

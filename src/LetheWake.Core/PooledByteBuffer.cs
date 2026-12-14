@@ -6,7 +6,7 @@ namespace LetheWake.Core;
 /// Owned slice of an <see cref="ArrayPool{T}"/> rented byte buffer that returns its backing array
 /// exactly once on <see cref="Dispose"/> to avoid Large Object Heap (LOH) churn on multi-megabyte batches.
 /// </summary>
-public sealed class PooledByteBuffer : IDisposable
+public sealed class PooledByteBuffer : IDisposable, LetheWake.Contracts.Plugins.V1.IEncodedBatch
 {
     private byte[]? _array;
     private readonly int _length;

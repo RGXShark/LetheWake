@@ -3,11 +3,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using LetheWake.Contracts;
+using LetheWake.Core.Translation;
 using Microsoft.Data.Sqlite;
 
 namespace LetheWake.Storage.Sqlite;
 
-public sealed class SqliteStateStore : IStateStore
+public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
 {
     private readonly string _connectionString;
     private readonly string _lockDirectory;
@@ -26,7 +27,7 @@ public sealed class SqliteStateStore : IStateStore
         {
             DataSource = fullPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Cache = SqliteCacheMode.Private
         }.ToString();
     }
 
@@ -54,11 +55,7 @@ public sealed class SqliteStateStore : IStateStore
                 bufferSize: 1);
             return ValueTask.FromResult<IAsyncDisposable?>(new FileLockHandle(stream));
         }
-        catch (IOException)
-        {
-            return ValueTask.FromResult<IAsyncDisposable?>(null);
-        }
-        catch (UnauthorizedAccessException)
+        catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 or 11)
         {
             return ValueTask.FromResult<IAsyncDisposable?>(null);
         }
@@ -66,71 +63,27 @@ public sealed class SqliteStateStore : IStateStore
 
     public async Task InitializeAsync(CancellationToken ct)
     {
-        const string ddl = """
-            CREATE TABLE IF NOT EXISTS sync_watermarks (
-                project_name       TEXT NOT NULL,
-                table_name         TEXT NOT NULL,
-                last_update_time   TEXT NULL,
-                last_sequence      INTEGER NULL,
-                updated_at_utc     TEXT NOT NULL,
-                schema_fingerprint TEXT NULL,
-                PRIMARY KEY (project_name, table_name)
-            );
-
-            CREATE TABLE IF NOT EXISTS sync_run_history (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                table_name       TEXT NOT NULL,
-                mode             TEXT NOT NULL,
-                started_at_utc   TEXT NOT NULL,
-                finished_at_utc  TEXT NOT NULL,
-                rows_read        INTEGER NOT NULL,
-                rows_loaded      INTEGER NOT NULL,
-                batches_sent     INTEGER NOT NULL,
-                bytes_sent       INTEGER NOT NULL,
-                succeeded        INTEGER NOT NULL,
-                error_message    TEXT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS inspection_history (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                table_name       TEXT NOT NULL,
-                from_day         TEXT NOT NULL,
-                to_day           TEXT NOT NULL,
-                checked_at_utc   TEXT NOT NULL,
-                mismatch_count   INTEGER NOT NULL,
-                healed_count     INTEGER NOT NULL,
-                details_json     TEXT NOT NULL,
-                succeeded        INTEGER NOT NULL,
-                error_message    TEXT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS wide_table_run_history (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                wide_table_name  TEXT NOT NULL,
-                action           TEXT NOT NULL,
-                started_at_utc   TEXT NOT NULL,
-                finished_at_utc  TEXT NOT NULL,
-                succeeded        INTEGER NOT NULL,
-                message          TEXT NULL,
-                error_message    TEXT NULL
-            );
-            """;
+        const string ddl = SqliteSqlWriter.Schema + SqliteSqlWriter.RecoverySchema;
 
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct);
-        await using var cmd = new SqliteCommand(ddl, conn);
+        using var tx = conn.BeginTransaction();
+        await using var cmd = new SqliteCommand(ddl, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct);
 
-        await EnsureSchemaFingerprintColumnAsync(conn, ct);
+        await EnsureSchemaFingerprintColumnAsync(conn, tx, ct);
+        tx.Commit();
     }
 
     public async Task<SyncWatermark?> GetWatermarkAsync(string projectName, string tableName, CancellationToken ct)
     {
-        const string sql = """
-            SELECT last_update_time, last_sequence, updated_at_utc, schema_fingerprint
-            FROM sync_watermarks
-            WHERE project_name = $project AND table_name = $table
-            """;
+        var active = await ReadByNameAsync(projectName, tableName, ct);
+        return active ?? await GetLegacyCheckpointAsync(projectName, tableName, ct);
+    }
+
+    public async Task<SyncWatermark?> GetLegacyCheckpointAsync(string projectName, string tableName, CancellationToken ct)
+    {
+        const string sql = SqliteSqlWriter.ReadLegacy;
 
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct);
@@ -153,12 +106,7 @@ public sealed class SqliteStateStore : IStateStore
 
     public async Task<IReadOnlyList<StoredWatermarkEntry>> GetAllWatermarksAsync(string projectName, CancellationToken ct)
     {
-        const string sql = """
-            SELECT table_name, last_update_time, last_sequence, updated_at_utc, schema_fingerprint
-            FROM sync_watermarks
-            WHERE project_name = $project
-            ORDER BY table_name
-            """;
+        const string sql = SqliteSqlWriter.ReadLegacyList;
 
         var list = new List<StoredWatermarkEntry>();
         await using var conn = new SqliteConnection(_connectionString);
@@ -177,26 +125,23 @@ public sealed class SqliteStateStore : IStateStore
             list.Add(new StoredWatermarkEntry(projectName, tableName, new SyncWatermark(lastUpdate, lastSeq, updatedAt, fp)));
         }
 
-        return list;
+        await reader.DisposeAsync();
+        await using var current = new SqliteCommand(SqliteSqlWriter.ActiveCheckpoints, conn);
+        current.Parameters.AddWithValue("$project", projectName);
+        await using var cursor = await current.ExecuteReaderAsync(ct);
+        var merged = list.ToDictionary(x => x.TableName, StringComparer.OrdinalIgnoreCase);
+        while (await cursor.ReadAsync(ct))
+        {
+            var name = cursor.GetString(0);
+            merged[name] = new StoredWatermarkEntry(projectName, name, JsonSerializer.Deserialize<SyncWatermark>(cursor.GetString(1))!);
+        }
+        return merged.Values.ToList();
     }
 
     public async Task<IReadOnlyList<SyncRunReport>> GetRecentSyncReportsAsync(string? tableName, int limit, CancellationToken ct)
     {
         var boundedLimit = Math.Clamp(limit, 1, 500);
-        var sql = string.IsNullOrWhiteSpace(tableName)
-            ? """
-              SELECT table_name, mode, started_at_utc, finished_at_utc, rows_read, rows_loaded, batches_sent, bytes_sent, succeeded, error_message
-              FROM sync_run_history
-              ORDER BY id DESC
-              LIMIT $limit
-              """
-            : """
-              SELECT table_name, mode, started_at_utc, finished_at_utc, rows_read, rows_loaded, batches_sent, bytes_sent, succeeded, error_message
-              FROM sync_run_history
-              WHERE table_name = $table
-              ORDER BY id DESC
-              LIMIT $limit
-              """;
+        var sql = string.IsNullOrWhiteSpace(tableName) ? SqliteSqlWriter.SyncHistory : SqliteSqlWriter.SyncHistoryAlternative;
 
         var list = new List<SyncRunReport>();
         await using var conn = new SqliteConnection(_connectionString);
@@ -223,7 +168,12 @@ public sealed class SqliteStateStore : IStateStore
                 reader.GetInt32(6),
                 reader.GetInt64(7),
                 reader.GetInt32(8) != 0,
-                reader.IsDBNull(9) ? null : reader.GetString(9)));
+                reader.IsDBNull(9) ? null : reader.GetString(9))
+            {
+                RowsSkippedByTransform = reader.IsDBNull(10) ? 0 : reader.GetInt64(10),
+                RowsEmitted = reader.IsDBNull(11) ? reader.GetInt64(5) : reader.GetInt64(11),
+                DecisionDigest = reader.IsDBNull(12) ? null : reader.GetString(12)
+            });
         }
 
         return list;
@@ -232,20 +182,7 @@ public sealed class SqliteStateStore : IStateStore
     public async Task<IReadOnlyList<InspectionReport>> GetRecentInspectionReportsAsync(string? tableName, int limit, CancellationToken ct)
     {
         var boundedLimit = Math.Clamp(limit, 1, 500);
-        var sql = string.IsNullOrWhiteSpace(tableName)
-            ? """
-              SELECT table_name, from_day, to_day, checked_at_utc, details_json, succeeded, error_message
-              FROM inspection_history
-              ORDER BY id DESC
-              LIMIT $limit
-              """
-            : """
-              SELECT table_name, from_day, to_day, checked_at_utc, details_json, succeeded, error_message
-              FROM inspection_history
-              WHERE table_name = $table
-              ORDER BY id DESC
-              LIMIT $limit
-              """;
+        var sql = string.IsNullOrWhiteSpace(tableName) ? SqliteSqlWriter.InspectionHistory : SqliteSqlWriter.InspectionHistoryAlternative;
 
         var list = new List<InspectionReport>();
         await using var conn = new SqliteConnection(_connectionString);
@@ -271,7 +208,10 @@ public sealed class SqliteStateStore : IStateStore
                 details?.Mismatches ?? [],
                 details?.HealedPartitions ?? [],
                 reader.GetInt32(5) != 0,
-                reader.IsDBNull(6) ? null : reader.GetString(6)));
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                details?.Skipped ?? false,
+                details?.VerifiedPartitions,
+                details?.IsCold ?? false));
         }
 
         return list;
@@ -279,22 +219,14 @@ public sealed class SqliteStateStore : IStateStore
 
     private sealed record InspectionDetailsDto(
         List<PartitionDiff>? Mismatches,
-        List<DateOnly>? HealedPartitions);
+        List<DateOnly>? HealedPartitions,
+        bool Skipped = false,
+        List<DateOnly>? VerifiedPartitions = null,
+        bool IsCold = false);
 
     public async Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct)
     {
-        const string sql = """
-            INSERT INTO sync_watermarks
-                (project_name, table_name, last_update_time, last_sequence, updated_at_utc, schema_fingerprint)
-            VALUES
-                ($project, $table, $lastUpdate, $lastSeq, $updatedAt, $fingerprint)
-            ON CONFLICT (project_name, table_name)
-            DO UPDATE SET
-                last_update_time = excluded.last_update_time,
-                last_sequence = excluded.last_sequence,
-                updated_at_utc = excluded.updated_at_utc,
-                schema_fingerprint = COALESCE(excluded.schema_fingerprint, sync_watermarks.schema_fingerprint)
-            """;
+        const string sql = SqliteSqlWriter.WriteLegacy;
 
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct);
@@ -310,16 +242,21 @@ public sealed class SqliteStateStore : IStateStore
 
     public async Task SaveSyncReportAsync(SyncRunReport report, CancellationToken ct)
     {
-        const string sql = """
-            INSERT INTO sync_run_history
-                (table_name, mode, started_at_utc, finished_at_utc, rows_read, rows_loaded, batches_sent, bytes_sent, succeeded, error_message)
-            VALUES
-                ($table, $mode, $start, $finish, $read, $loaded, $batches, $bytes, $ok, $err)
-            """;
+
 
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct);
-        await using var cmd = new SqliteCommand(sql, conn);
+        using var tx = conn.BeginTransaction();
+        await WriteReportAsync(conn, tx, report, ct);
+        tx.Commit();
+    }
+
+    private static async Task WriteReportAsync(SqliteConnection conn, SqliteTransaction? tx, SyncRunReport report, CancellationToken ct)
+    {
+        await using var cmd = new SqliteCommand(SqliteSqlWriter.WriteReport, conn, tx);
+        cmd.Parameters.AddWithValue("$skipped", report.RowsSkippedByTransform);
+        cmd.Parameters.AddWithValue("$emitted", report.RowsEmitted);
+        cmd.Parameters.AddWithValue("$decision", (object?)report.DecisionDigest ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$table", report.TableName);
         cmd.Parameters.AddWithValue("$mode", report.Mode.ToString());
         cmd.Parameters.AddWithValue("$start", report.StartedAtUtc.ToString("O"));
@@ -335,17 +272,15 @@ public sealed class SqliteStateStore : IStateStore
 
     public async Task SaveInspectionReportAsync(InspectionReport report, CancellationToken ct)
     {
-        const string sql = """
-            INSERT INTO inspection_history
-                (table_name, from_day, to_day, checked_at_utc, mismatch_count, healed_count, details_json, succeeded, error_message)
-            VALUES
-                ($table, $fromDay, $toDay, $checkedAt, $mismatches, $healed, $details, $ok, $err)
-            """;
+        const string sql = SqliteSqlWriter.WriteInspection;
 
         var detailsJson = JsonSerializer.Serialize(new
         {
             report.Mismatches,
-            report.HealedPartitions
+            report.HealedPartitions,
+            report.Skipped,
+            report.VerifiedPartitions,
+            report.IsCold
         });
 
         await using var conn = new SqliteConnection(_connectionString);
@@ -365,12 +300,7 @@ public sealed class SqliteStateStore : IStateStore
 
     public async Task SaveWideTableReportAsync(WideTableRunReport report, CancellationToken ct)
     {
-        const string sql = """
-            INSERT INTO wide_table_run_history
-                (wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message)
-            VALUES
-                ($name, $action, $start, $finish, $ok, $msg, $err)
-            """;
+        const string sql = SqliteSqlWriter.WriteWideReport;
 
         await using var conn = new SqliteConnection(_connectionString);
         await conn.OpenAsync(ct);
@@ -392,20 +322,7 @@ public sealed class SqliteStateStore : IStateStore
     {
         var bounded = Math.Clamp(limit, 1, 500);
         var hasFilter = !string.IsNullOrWhiteSpace(wideTableName);
-        var sql = hasFilter
-            ? """
-              SELECT wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message
-              FROM wide_table_run_history
-              WHERE wide_table_name = $name
-              ORDER BY id DESC
-              LIMIT $limit
-              """
-            : """
-              SELECT wide_table_name, action, started_at_utc, finished_at_utc, succeeded, message, error_message
-              FROM wide_table_run_history
-              ORDER BY id DESC
-              LIMIT $limit
-              """;
+        var sql = hasFilter ? SqliteSqlWriter.WideHistory : SqliteSqlWriter.WideHistoryAlternative;
 
         var results = new List<WideTableRunReport>();
         await using var conn = new SqliteConnection(_connectionString);
@@ -433,9 +350,9 @@ public sealed class SqliteStateStore : IStateStore
         return results;
     }
 
-    private static async Task EnsureSchemaFingerprintColumnAsync(SqliteConnection conn, CancellationToken ct)
+    private static async Task EnsureSchemaFingerprintColumnAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken ct)
     {
-        await using var pragma = new SqliteCommand("PRAGMA table_info(sync_watermarks);", conn);
+        await using var pragma = new SqliteCommand(SqliteSqlWriter.Columns, conn, tx);
         await using var reader = await pragma.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
@@ -445,7 +362,8 @@ public sealed class SqliteStateStore : IStateStore
             }
         }
 
-        await using var alter = new SqliteCommand("ALTER TABLE sync_watermarks ADD COLUMN schema_fingerprint TEXT NULL;", conn);
+        await reader.DisposeAsync();
+        await using var alter = new SqliteCommand(SqliteSqlWriter.AddFingerprint, conn, tx);
         await alter.ExecuteNonQueryAsync(ct);
     }
 

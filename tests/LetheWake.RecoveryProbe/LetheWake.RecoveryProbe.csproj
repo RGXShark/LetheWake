@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LetheWake.Contracts\LetheWake.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\LetheWake.Core\LetheWake.Core.csproj" />
+    <ProjectReference Include="..\..\src\Adapters\LetheWake.Storage.Sqlite\LetheWake.Storage.Sqlite.csproj" />
+  </ItemGroup>
+</Project>

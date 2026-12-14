@@ -8,6 +8,10 @@ namespace LetheWake.Core.Translation;
 /// </summary>
 public static class OracleSqlWriter
 {
+    public static SqlStatement WriteProbe() => new("SELECT 1 FROM DUAL", []);
+
+    public static SqlStatement WriteSourceTimeQuery() => new("SELECT SYSDATE FROM DUAL", []);
+
     public static SqlStatement WriteSelect(TableSyncConfig table, SplitSpec split)
     {
         if (table.Columns.Count == 0)
@@ -16,7 +20,8 @@ public static class OracleSqlWriter
         }
 
         var qualifiedTable = FormatObject(table.SourceSchema, table.SourceTable);
-        var selectCols = string.Join(", ", table.Columns.Select(c => NameGuard.QuoteDouble(c, "column")));
+        var selectCols = string.Join(", ", table.Columns.Select(c =>
+            ProjectValue(table, c, NameGuard.QuoteDouble(c, "column"))));
 
         return split switch
         {
@@ -71,7 +76,7 @@ public static class OracleSqlWriter
                     DBMS_ROWID.ROWID_CREATE(1, o.data_object_id, e.relative_fno, e.block_id, 0) AS start_rid,
                     DBMS_ROWID.ROWID_CREATE(1, o.data_object_id, e.relative_fno, e.block_id + e.blocks - 1, 32767) AS end_rid
                 FROM (
-                    SELECT relative_fno, block_id, blocks,
+                    SELECT relative_fno, block_id, blocks, partition_name,
                            NTILE(:buckets) OVER (ORDER BY relative_fno, block_id) AS grp
                     FROM user_extents
                     WHERE segment_name = UPPER(:table_name)
@@ -79,8 +84,11 @@ public static class OracleSqlWriter
                 ) e
                 JOIN user_objects o
                   ON o.object_name = UPPER(:table_name)
+                 AND (o.subobject_name = e.partition_name OR (o.subobject_name IS NULL AND e.partition_name IS NULL))
+                 AND o.object_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION')
                  AND o.data_object_id IS NOT NULL
                 WHERE e.grp IS NOT NULL
+                ORDER BY o.data_object_id, e.relative_fno, e.block_id
                 """;
             return new SqlStatement(userSql, [new SqlParam("buckets", buckets), new SqlParam("table_name", validTable)]);
         }
@@ -91,7 +99,7 @@ public static class OracleSqlWriter
                 DBMS_ROWID.ROWID_CREATE(1, o.data_object_id, e.relative_fno, e.block_id, 0) AS start_rid,
                 DBMS_ROWID.ROWID_CREATE(1, o.data_object_id, e.relative_fno, e.block_id + e.blocks - 1, 32767) AS end_rid
             FROM (
-                SELECT relative_fno, block_id, blocks,
+                SELECT relative_fno, block_id, blocks, partition_name,
                        NTILE(:buckets) OVER (ORDER BY relative_fno, block_id) AS grp
                 FROM dba_extents
                 WHERE owner = UPPER(:owner_name)
@@ -101,8 +109,11 @@ public static class OracleSqlWriter
             JOIN all_objects o
               ON o.owner = UPPER(:owner_name)
              AND o.object_name = UPPER(:table_name)
+             AND (o.subobject_name = e.partition_name OR (o.subobject_name IS NULL AND e.partition_name IS NULL))
+             AND o.object_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION')
              AND o.data_object_id IS NOT NULL
             WHERE e.grp IS NOT NULL
+            ORDER BY o.data_object_id, e.relative_fno, e.block_id
             """;
 
         return new SqlStatement(
@@ -179,7 +190,7 @@ public static class OracleSqlWriter
     {
         var qualifiedTable = FormatObject(table.SourceSchema, table.SourceTable);
         var col = NameGuard.QuoteDouble(timeColumn, "partition column");
-        return new SqlStatement($"SELECT MIN({col}), MAX({col}) FROM {qualifiedTable}", []);
+        return new SqlStatement($"SELECT MIN({col}), MAX({col}), COUNT(*) - COUNT({col}) FROM {qualifiedTable}", []);
     }
 
     public static SqlStatement WritePrimaryKeyBoundsQuery(TableSyncConfig table, string pkColumn)
@@ -200,8 +211,8 @@ public static class OracleSqlWriter
         var partCol = NameGuard.QuoteDouble(table.PartitionColumn, "partition column");
         var checksumExpr = string.IsNullOrWhiteSpace(table.ChecksumNumericColumn)
             ? "NULL"
-            : $"SUM({NameGuard.QuoteDouble(table.ChecksumNumericColumn, "checksum column")})";
-        var hashExpr = BuildMd5HashSumExpr(table.ChecksumColumns);
+            : $"TO_CHAR(CAST(SUM({NameGuard.QuoteDouble(table.ChecksumNumericColumn, "checksum column")}) AS NUMBER(38,{FingerprintSqlWriter.SumScale(table)})), 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')";
+        var hashExpr = FingerprintSqlWriter.HashSum(table, FingerprintDialect.Oracle);
 
         var sql = $"""
             SELECT TRUNC({partCol}) AS p_day, COUNT(*) AS row_cnt, {checksumExpr} AS chk_sum, {hashExpr} AS hash_sum
@@ -219,12 +230,18 @@ public static class OracleSqlWriter
             ]);
     }
 
-    public static SqlStatement WritePurgeMlogStatement(string? ownerSchema, string mlogTable, long lastSequenceInclusive)
+    public static SqlStatement WritePurgeMlogStatement(
+        string? ownerSchema, string mlogTable, long afterSequence, long lastSequenceInclusive)
     {
+        if (afterSequence < 0 || afterSequence >= lastSequenceInclusive)
+        {
+            throw new InvalidOperationException("mlog_ack_range_invalid");
+        }
+
         var mlog = FormatObject(ownerSchema, mlogTable);
         return new SqlStatement(
-            $"DELETE FROM {mlog} WHERE SEQUENCE$$ <= :last_seq",
-            [new SqlParam("last_seq", lastSequenceInclusive)]);
+            $"DELETE FROM {mlog} WHERE SEQUENCE$$ > :after_seq AND SEQUENCE$$ <= :last_seq",
+            [new SqlParam("after_seq", afterSequence), new SqlParam("last_seq", lastSequenceInclusive)]);
     }
 
     public static CanonicalType MapNativeType(string nativeType, int? precision, int? scale)
@@ -270,54 +287,102 @@ public static class OracleSqlWriter
             throw new InvalidOperationException($"Table '{table.Name}' requires PrimaryKeys for OracleMlog sync.");
         }
 
+        if (mlog.LastSequenceExclusive < 0 || mlog.MaxRows is <= 0)
+        {
+            throw new InvalidOperationException("mlog_range_invalid");
+        }
+
         var baseTable = FormatObject(table.SourceSchema, table.SourceTable);
         var mlogTable = FormatObject(table.SourceSchema, mlog.MlogTableName);
-        var pkList = string.Join(", ", mlog.PrimaryKeys.Select(pk => NameGuard.QuoteDouble(pk, "primary key")));
-        var joinCond = string.Join(" AND ", mlog.PrimaryKeys.Select(pk =>
-            $"b.{NameGuard.QuoteDouble(pk, "primary key")} = c.{NameGuard.QuoteDouble(pk, "primary key")}"));
-
-        var pkSet = new HashSet<string>(mlog.PrimaryKeys, StringComparer.OrdinalIgnoreCase);
+        var keys = TargetKey.Resolve(table with { PrimaryKeys = mlog.PrimaryKeys.ToList() });
+        var logColumns = keys.Select(key => NameGuard.QuoteDouble(key, "target key")).ToArray();
+        var keyList = string.Join(", ", logColumns);
+        var joinCond = string.Join(" AND ", logColumns.Select(q => $"b.{q} = c.{q}"));
         var selectCols = string.Join(", ", table.Columns.Select(col =>
         {
             var q = NameGuard.QuoteDouble(col, "column");
-            return pkSet.Contains(col) ? $"COALESCE(b.{q}, c.{q}) AS {q}" : $"b.{q}";
+            return ProjectValue(table, col, keys.Contains(col, StringComparer.OrdinalIgnoreCase) ? $"c.{q}" : $"b.{q}");
         }));
 
-        var innerSql = $"""
-            WITH latest_changes AS (
-                SELECT {pkList}, DMLTYPE$$, SEQUENCE$$,
-                       ROW_NUMBER() OVER (PARTITION BY {pkList} ORDER BY SEQUENCE$$ DESC) AS rn
-                FROM {mlogTable}
-                WHERE SEQUENCE$$ > :last_seq
+        // Verify a bounded prefix of visible raw events BEFORE deduplication. Reading
+        // one additional sequence detects a duplicate straddling a batch boundary.
+        // On a gap (e.g. a still-open earlier transaction), fail the WHOLE prefix.
+        // Log columns must include the old partition value, even for deleted keys.
+        var ordered = $"""
+            SELECT {keyList}, SEQUENCE$$
+            FROM {mlogTable}
+            WHERE SEQUENCE$$ > :last_seq OR SEQUENCE$$ IS NULL
+            ORDER BY SEQUENCE$$ NULLS FIRST
+            """;
+        var sample = mlog.MaxRows.HasValue
+            ? $"SELECT * FROM ({ordered}) WHERE ROWNUM <= :max_rows + 1"
+            : ordered;
+        var limit = mlog.MaxRows.HasValue ? "WHERE lw_pos <= :max_rows" : string.Empty;
+        // Re-read each touched target key at the same statement snapshot. A base
+        // row still present means upsert, even after delete/reinsert of the same key.
+        var sql = $"""
+            WITH numbered AS (
+                SELECT {keyList}, SEQUENCE$$,
+                       ROW_NUMBER() OVER (ORDER BY SEQUENCE$$ NULLS FIRST) AS lw_pos,
+                       LEAD(SEQUENCE$$) OVER (ORDER BY SEQUENCE$$ NULLS FIRST) AS lw_next
+                FROM ({sample})
+            ), latest_changes AS (
+                SELECT {keyList}, SEQUENCE$$,
+                       MIN(CASE WHEN SEQUENCE$$ = :last_seq + lw_pos
+                                     AND (lw_next IS NULL OR lw_next > SEQUENCE$$)
+                                THEN 1 ELSE 0 END) OVER () AS lw_complete,
+                       ROW_NUMBER() OVER (PARTITION BY {keyList} ORDER BY SEQUENCE$$ DESC) AS lw_rank
+                FROM numbered
+                {limit}
             )
-            SELECT {selectCols}, c.DMLTYPE$$, c.SEQUENCE$$
+            SELECT {selectCols},
+                   CASE WHEN c.lw_complete = 0 THEN 'G'
+                        WHEN b.{logColumns[0]} IS NULL THEN 'D' ELSE 'U' END AS lw_action,
+                   c.SEQUENCE$$
             FROM latest_changes c
             LEFT JOIN {baseTable} b ON {joinCond}
-            WHERE c.rn = 1
+            WHERE c.lw_rank = 1
             ORDER BY c.SEQUENCE$$
             """;
-
-        if (mlog.MaxRows is > 0)
+        var parameters = new List<SqlParam> { new("last_seq", mlog.LastSequenceExclusive) };
+        if (mlog.MaxRows.HasValue)
         {
-            var boundedSql = $"SELECT * FROM ({innerSql}) WHERE ROWNUM <= :max_rows";
-            return new SqlStatement(
-                boundedSql,
-                [new SqlParam("last_seq", mlog.LastSequenceExclusive), new SqlParam("max_rows", mlog.MaxRows.Value)]);
+            parameters.Add(new SqlParam("max_rows", mlog.MaxRows.Value));
         }
 
-        return new SqlStatement(innerSql, [new SqlParam("last_seq", mlog.LastSequenceExclusive)]);
+        return new SqlStatement(sql, parameters);
     }
 
-    private static string BuildMd5HashSumExpr(IReadOnlyList<string> columns)
+    private static string ProjectValue(TableSyncConfig table, string name, string value)
     {
-        if (columns.Count == 0)
+        var column = table.ResolvedSchema?.Columns.FirstOrDefault(c =>
+            c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (column is null)
         {
-            return "NULL";
+            return value;
         }
 
-        var parts = columns.Select(c => $"NVL(TO_CHAR({NameGuard.QuoteDouble(c, "checksum column")}), '')");
-        var concat = string.Join(" || '|' || ", parts);
-        return $"SUM(TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH({concat}, 'MD5')), 1, 8), 'XXXXXXXX'))";
+        var alias = NameGuard.QuoteDouble(name, "column");
+        if (column.CanonicalType == CanonicalType.Decimal)
+        {
+            // Avoid any round-trip through System.Decimal or a session-dependent decimal separator.
+            return $"TO_CHAR({value}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''') AS {alias}";
+        }
+
+        if (column.CanonicalType == CanonicalType.DateTime)
+        {
+            if (column.Scale > 6)
+            {
+                throw new InvalidOperationException("timestamp_precision_exceeded");
+            }
+
+            if (column.NativeType.Contains("TIME ZONE", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("timestamp_zone_mapping_required");
+            }
+        }
+
+        return value;
     }
 
     private static string FormatObject(string? schema, string name)

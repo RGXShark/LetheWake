@@ -54,7 +54,7 @@ public interface ISourceAdapter
         CancellationToken ct);
 }
 
-public interface IDorisSink
+public interface IStreamLoader
 {
     Task TestConnectionAsync(DorisSinkConfig sink, CancellationToken ct);
 
@@ -67,6 +67,10 @@ public interface IDorisSink
         string? temporaryPartitionName,
         CancellationToken ct);
 
+}
+
+public interface IPartitionManager : IDorisRecovery
+{
     Task<IReadOnlyList<PartitionFingerprint>> ComputePartitionFingerprintsAsync(
         DorisSinkConfig sink,
         TableSyncConfig table,
@@ -93,6 +97,10 @@ public interface IDorisSink
         string temporaryPartitionName,
         CancellationToken ct);
 
+}
+
+public interface IWideTableManager
+{
     Task RefreshMaterializedViewsAsync(
         DorisSinkConfig sink,
         IReadOnlyList<string> materializedViews,
@@ -102,9 +110,9 @@ public interface IDorisSink
         DorisSinkConfig sink,
         CancellationToken ct);
 
-    Task ExecuteDorisSqlAsync(
+    Task ExecuteWideTableCommandAsync(
         DorisSinkConfig sink,
-        string sql,
+        WideTableConfig definition,
         CancellationToken ct);
 
     Task DropMaterializedViewIfExistsAsync(
@@ -117,6 +125,10 @@ public interface IDorisSink
         string wideTableName,
         int limit,
         CancellationToken ct);
+}
+
+public interface IDorisSink : IStreamLoader, IPartitionManager, IWideTableManager
+{
 }
 
 public interface IStateStore

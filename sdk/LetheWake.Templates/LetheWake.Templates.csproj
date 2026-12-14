@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>LetheWake.Templates</PackageId>
+    <Version>1.0.0</Version>
+    <PackageType>Template</PackageType>
+    <Description>Standalone source, sink and transform plugin templates for LetheWake.</Description>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../docs/plugins/SDK.md" Pack="true" PackagePath="README.md" />
+    <None Include="../../samples/plugins/Example.*/**/*"
+          Exclude="../../samples/plugins/**/obj/**;../../samples/plugins/**/bin/**"
+          Pack="true" PackagePath="content/" />
+    <None Include="fixture/.template.config/template.json" Pack="true"
+          PackagePath="content/Example.Demo/.template.config/template.json" />
+    <None Include="../../samples/plugins/lethewake.v2.json" Pack="true"
+          PackagePath="content/Example.Demo/lethewake.v2.json" />
+    <None Include="../../samples/plugins/input/*.ndjson" Pack="true" PackagePath="content/Example.Demo/input/" />
+    <None Include="../../samples/plugins/Conformance/Program.cs;../../samples/plugins/Conformance/Conformance.csproj"
+          Pack="true" PackagePath="content/Example.Demo/Conformance/" />
+  </ItemGroup>
+</Project>
