@@ -1,51 +1,57 @@
-# LetheWake · 轻量、可扩展的 .NET ETL/ELT 引擎
+# LetheWake · A lightweight, extensible ETL/ELT engine for .NET
 
-LetheWake 用来**在数据库之间做全量和增量同步，并自动核对两边的数据是否一致**。可以用命令行同步一张表，也可以让程序定时运行，在自带的网页控制台里查看进度、查找差异和补数。项目用 C# 和 .NET 11 编写，运行时不依赖 JVM。
+**English** · [简体中文](README.zh-CN.md)
 
-**目前内置的数据库同步路径是 Oracle / MySQL → Apache Doris 4.x。** 写入前可以逐行改名、转换类型、映射值或过滤数据。多表关联和汇总仍然在 Doris 中执行。也可以单独开发读取、转换或写入插件，不需要重新编译 CLI 和 Web。可以直接查看[数据库支持列表](#databases)、[插件开发入门](#plugins)和[未来方向](#roadmap)。
+LetheWake **syncs tables from Oracle and MySQL to Apache Doris 4.x, checks for discrepancies, and rebuilds the partitions that need repair**. Run a full or incremental sync from the command line, schedule recurring jobs with the daemon, or use the Web console to inspect individual runs. LetheWake is written in C# and runs on .NET 11 without a JVM.
 
-[![LetheWake 运行总览，工单表从 Oracle 同步到 Doris，12 月 11 日的分区少了 47 行](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg)
+You can rename columns, convert types, map values, and filter rows before writing. Doris handles joins and aggregations. To support another data source, transformation, or destination, build a plugin without recompiling the CLI or Web host.
 
-*运行总览（模拟数据）　12 月 11 日的工单分区在 Oracle 中有 12,840 行，在 Doris 中少了 47 行。* [查看更多页面截图](#screenshots)
+[Quickstart](#quickstart) · [Supported databases](#databases) · [Plugin development](#plugins) · [Screenshots](#screenshots) · [Deployment](#deployment) · [Roadmap](#roadmap)
 
-比如工厂用 MES 管理生产工单，用 WMS 管理出入库。想知道一批工单完工后实际入库了多少，可以先把工单表和入库明细表分别同步到 Doris，再在 Doris 中把两张表关联起来，供报表查询。
+[![LetheWake Overview showing 47 missing work orders in the December 11 Doris partition](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg)
 
-已经同步过的工单，后来又有人手工修改了怎么办？如果工单状态改成了“已完工”，`UPDATE_TIME` 却没变，按更新时间同步就可能漏掉这次修改。两边的工单数量也一样，单看行数发现不了。把工单状态加入校验列以后，LetheWake 可以按天核对两边的数据。找到有差异的日期后，只需要重新同步这一天的数据。
+*Overview with sample data. Oracle has 12,840 work orders for December 11. Doris is missing 47 of them.*
+
+Suppose a factory tracks work orders in a manufacturing execution system (MES) and receipts in a warehouse management system (WMS). To see how many finished units actually reached the warehouse, sync both tables to Doris and join them there for reporting.
+
+Now suppose someone marks a work order as complete without changing `UPDATE_TIME`. A timestamp-based sync can miss the edit, and the row counts still match. Include the status column in the checksum to catch that change during a daily partition check. Once you know which day differs, you can rebuild just that partition.
 
 <a name="databases"></a>
 
-## 目前支持的数据库
+## Supported databases
 
-| 数据库 | 在 LetheWake 中的用途 | 目前可以做什么 |
+| Database | Role | Built-in support |
 | --- | --- | --- |
-| [Oracle](src/Adapters/LetheWake.Sources.Oracle/) | 数据源 | 分片全量读取、按更新时间读取增量。配置物化视图日志后，还可以通过 `OracleMlog` 读取新增、修改和删除记录。无需安装 Oracle Instant Client。 |
-| [MySQL](src/Adapters/LetheWake.Sources.MySql/) | 数据源 | 分片全量读取、按更新时间回溯读取增量。可以按天巡检，发现漏掉的修改和物理删除。目前没有接入 binlog。 |
-| [Apache Doris 4.x](src/Adapters/LetheWake.Sink.Doris/) | 写入目标 | 通过 Stream Load 批量写入，核实写入结果，按天对账和替换分区，刷新异步物化视图或执行配置好的 SQL 脚本。 |
-| [SQLite](src/Adapters/LetheWake.Storage.Sqlite/) | 本地状态库 | 保存每条管道的同步进度、批次、历史记录和待办。仅供程序内部使用。 |
+| [Oracle](src/Adapters/LetheWake.Sources.Oracle/) | Source | Parallel full reads and timestamp-based incremental reads. With a materialized view log, `OracleMlog` also captures inserts, updates, and deletes. Runs without Oracle Instant Client. |
+| [MySQL](src/Adapters/LetheWake.Sources.MySql/) | Source | Parallel full reads and timestamp-based incremental reads with a lookback window. Daily checks can catch missed updates and hard deletes. Binlog capture is not yet available. |
+| [Apache Doris 4.x](src/Adapters/LetheWake.Sink.Doris/) | Destination | Batch writes with Stream Load, load verification, daily partition checks and replacement, asynchronous materialized view refreshes, and configured SQL scripts. |
+| [SQLite](src/Adapters/LetheWake.Storage.Sqlite/) | Local state store | Tracks checkpoints, batches, history, and pending work for each pipeline. Used internally only. |
 
-可以在同一个项目中同时使用这两种来源。内置连接器暂不支持把 Oracle 或 MySQL 作为写入目标，也不能直接在这两个库之间互相同步。仓库中的文件源和本地账本用来演示插件接口，不计入数据库支持列表。
+You can use Oracle and MySQL sources in the same project. The built-in connectors write only to Doris, so direct Oracle-to-MySQL and MySQL-to-Oracle syncs are unavailable. The sample file source and local ledger demonstrate the plugin API.
 
-## 第一次使用，如何打开 LetheWake
+<a name="quickstart"></a>
 
-**只想看看页面，或者了解一次同步是怎么完成的，可以先不准备数据库。** 仓库里附带了工单表和库存流水表的配置示例，测试也会自行准备数据。先启动本地 Web 服务，再用浏览器访问它。直接打开 `wwwroot/index.html` 无法读取管道配置和同步记录。
+## Quickstart
 
-**下载源码 → 安装 .NET SDK → 编译项目 → 启动控制台 → 查看示例管道。**
+**You can explore the console and run a sample sync without a database.** The repository includes example pipelines for work orders and inventory transactions. The test below supplies its own data.
 
-下面的步骤只用到 .NET SDK 和浏览器。Node.js 用于后面的前端测试。
+Start the Web host and open its URL in a browser. Opening `wwwroot/index.html` directly bypasses the APIs that serve pipeline settings and run history. You only need the .NET SDK and a browser for this walkthrough. Node.js is used later for the frontend tests.
+
+**To use the console in English**, select **EN** in the top right. The sample configuration defaults to Chinese. You can also set `"Language": "en-US"` in your local copy to change the default.
 
 ### Windows
 
-1. **下载并解压源码。** 在仓库页面点击 **Code → Download ZIP**，把压缩包完整解压到本地。已经用 Git 克隆过的可以直接使用现有目录。
-2. **安装 .NET 11 SDK。** 在 [.NET 下载页](https://dotnet.microsoft.com/download/dotnet/11.0)选择适合自己系统的 SDK，版本要求见 [global.json](global.json)。只安装运行时无法从源码编译项目。
-3. **进入项目目录。** 打开能同时看到 `README.md`、`LetheWake.slnx`、`configs` 和 `src` 的文件夹，在地址栏输入 `powershell` 并回车。下文的命令都从这个目录开始运行。
-4. **编译项目。** 依次运行下面两条命令。第一条会显示当前项目使用的 SDK 版本，第二条会还原依赖并编译。第一次还原依赖通常需要联网，等到显示编译成功、0 个错误后再继续。
+1. **Get the source.** Select **Code → Download ZIP** on GitHub and extract the archive, or use an existing Git checkout.
+2. **Install the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0).** Check [global.json](global.json) for the required version. Building from source requires the SDK even if you already have the runtime.
+3. **Open PowerShell in the repository root.** In File Explorer, open the folder containing `README.md`, `LetheWake.slnx`, `configs`, and `src`. Type `powershell` in the address bar and press Enter. Run the commands below from this folder.
+4. **Check the SDK and build the solution.** The first build usually needs internet access to restore dependencies. Wait for the build to finish with zero errors.
 
    ```powershell
    dotnet --version
    dotnet build LetheWake.slnx -c Release
    ```
 
-5. **准备一份自己的配置。** 在同一个窗口运行下面的命令。它会把[示例配置](configs/lethewake.sample.json)复制为 `configs/local.demo.json`。以后在页面上保存的修改会写进这份副本，已有的副本会保留。
+5. **Make a local configuration file.** This copies the [sample configuration](configs/lethewake.sample.json) to `configs/local.demo.json` if the file does not already exist. The console saves edits to this copy.
 
    ```powershell
    if (-not (Test-Path -LiteralPath 'configs/local.demo.json')) {
@@ -53,19 +59,19 @@ LetheWake 用来**在数据库之间做全量和增量同步，并自动核对�
    }
    ```
 
-6. **启动网页。** 运行下面的命令。看到终端显示监听地址后，用浏览器打开 <http://127.0.0.1:5080/>。
+6. **Start the Web console.** Once the terminal displays the listening address, open <http://127.0.0.1:5080/>.
 
    ```powershell
    dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
    ```
 
-打开“同步管道”，第一次使用示例配置时，可以看到 `mes_work_order` 和 `wms_inventory_log` 两条管道。能看到这两个名称，说明网页已经可以读取本地配置。此时还没有执行同步，页面里没有历史记录，提示“未检测到主进程心跳”也是正常的。
+Open **Pipelines**. With a fresh copy of the sample configuration, you should see `mes_work_order` and `wms_inventory_log`. Those names confirm that the console can read your configuration. No sync has run yet, so an empty history and **Daemon not connected** are expected.
 
-**使用网页时请保留启动它的终端窗口。** 在这个窗口按 `Ctrl+C` 可以停止服务。以后再打开时，进入同一个目录，运行第 6 步的命令即可。更新过源码后，先重新执行第 4 步。
+**Keep the terminal open while using the console.** Press `Ctrl+C` to stop the service. To restart it later, repeat step 6 from the same folder. If you updated the source, rerun step 4 first.
 
 ### Linux
 
-安装与 [global.json](global.json) 兼容的 .NET 11 SDK，在项目目录打开终端，依次运行下面的命令。
+Install a .NET 11 SDK compatible with [global.json](global.json), open a terminal in the repository root, and run the following commands.
 
 ```bash
 dotnet --version
@@ -74,127 +80,127 @@ test -e configs/local.demo.json || cp configs/lethewake.sample.json configs/loca
 dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
 ```
 
-在运行服务的电脑上访问 <http://127.0.0.1:5080/>。上面的地址只供本机访问。如果安装在另一台服务器上，请参考后面的[部署说明](#部署和日常使用)。
+Open <http://127.0.0.1:5080/> on the same machine. This address only accepts local connections. For a remote server, see [Deployment](#deployment).
 
-### 想先试一次同步
+### Run your first sync without a database
 
-保持网页运行，另开一个终端进入项目目录。完成前面的编译后，Windows 和 Linux 都可以运行下面这条命令。
+Leave the console running. Open a second terminal in the repository root and run this test on Windows or Linux after building the solution.
 
 ```bash
 dotnet test tests/LetheWake.Tests -c Release --no-build --filter "FullyQualifiedName~RunTableSyncAsync_FullAndIncremental"
 ```
 
-看到 **1 个测试通过**，就已经在本机跑完了一次全量和一次增量同步。这个[示例](tests/LetheWake.Tests/SyncEngineServiceTests.cs)里一开始有 5 行数据，每批最多写 2 行，所以分成了 3 批。全量结束后触发一次宽表刷新，再读入 2 行变化，最后保存的日志序号为 `99`。
+**One passing test** means you ran both a full sync and an incremental sync. The [test](tests/LetheWake.Tests/SyncEngineServiceTests.cs) starts with five rows and a batch size of two, so the full sync writes three batches and triggers one materialized view refresh. The incremental run reads two changes and saves log sequence `99`.
 
-这里使用项目中的同步引擎和临时 SQLite 数据库，源库和 Doris 的响应由测试程序模拟。**测试使用自己的状态库，运行结果不会出现在刚才打开的网页里。** 如果想看看页面如何显示分区差异和上下游关系，可以打开[视觉元素库](http://127.0.0.1:5080/visuals.html)，里面有单独准备的演示数据。
+The test uses the real sync engine, a temporary SQLite database, and simulated responses from the source and Doris. **The run uses its own state store, so it will not appear in your console history.** Open the [SVG library](http://127.0.0.1:5080/visuals.html) to see how the console displays partition differences and upstream dependencies with sample data.
 
-### 不熟悉命令行，也可以请 AI 协助
+### Set up with a coding assistant
 
-如果使用的编程助手可以读取本机文件并运行命令，可以在项目目录中把下面这段话发给它。先用示例配置打开网页即可，不需要把数据库密码交给助手。
+If your coding assistant can read local files and run commands, open the project folder and give it the following prompt. The walkthrough needs no database credentials.
 
 ```text
-请帮我在这台电脑上运行 LetheWake，先用仓库里的示例配置了解项目。
+Help me run LetheWake locally with the sample configuration in this repository.
 
-请阅读 README.md 和 global.json，检查当前目录和 .NET SDK 版本。
-编译 LetheWake.slnx 的 Release 版本，用本地配置副本启动网页控制台。
-如果已有个人配置，请保留原文件，另外创建一份演示配置。
-请确认网页能列出工单和库存两条示例管道，再运行 README 中的全量和增量同步测试。
-这次不连接业务库，也不执行真实写入。请告诉我访问地址、测试结果，以及怎样停止和重新启动服务。
+Read README.md and global.json, then check the current directory and .NET SDK version.
+Build LetheWake.slnx in Release mode and start the Web console with a local copy of the sample configuration.
+Keep any personal configuration files intact. Create a separate demo file if necessary.
+Verify that the console lists the work order and inventory pipelines, then run the full and incremental sync test in the README.
+Do not connect to business databases or write to them. Give me the console URL, the test result, and instructions for stopping and restarting the service.
 ```
 
-### 常见启动问题
+### Troubleshooting startup
 
-| 看到的情况 | 可以先检查什么 |
+| Symptom | What to check |
 | --- | --- |
-| 找不到 `dotnet`，或者提示没有匹配的 SDK | 重新打开终端，在项目目录运行 `dotnet --list-sdks`，对照 `global.json` 检查已安装的版本。 |
-| 还原 NuGet 包失败 | 查看第一条还原错误，检查包源和网络。还原成功后再编译。 |
-| 提示找不到程序或配置文件 | 确认已经使用 `-c Release` 编译，当前目录下有 `configs/local.demo.json`。 |
-| 浏览器无法访问，或端口已被占用 | 查看启动窗口中实际显示的地址。若 5080 已占用，把启动命令和浏览器地址中的端口一起改成 5081。 |
-| 网页能打开，但没有记录或心跳 | Web 和定时同步程序分别运行。只打开网页不会自动同步表，也不会启动守护进程。 |
-| 能看到表名，点开样本或宽表详情却报错 | 列表里的名称来自配置文件。读取源表样本和预览宽表结果需要连接对应数据库。 |
+| `dotnet` is missing or no compatible SDK is found | Reopen the terminal, run `dotnet --list-sdks` from the repository root, and compare the installed versions with `global.json`. |
+| NuGet restore fails | Start with the first restore error. Check the package sources and network connection, then restore before rebuilding. |
+| The executable or configuration file cannot be found | Verify that you built with `-c Release` and that `configs/local.demo.json` exists under the current directory. |
+| The browser cannot connect or the port is in use | Check the address printed by the Web host. If port 5080 is busy, change it to 5081 in both the startup command and the browser URL. |
+| The console opens but shows no runs or heartbeat | The Web host and the sync daemon run separately. Opening the console does not start the daemon or sync any tables. |
+| Pipeline names appear but previews fail | Names come from the configuration file. Source samples and wide table previews require access to the corresponding database. |
 
 <a name="plugins"></a>
 
-## 如何开发自己的插件
+## Build a plugin
 
-假设你想接入一种新的数据源，或者在写入以前，把不同业务系统里的状态码统一成同一种写法。源端读取、逐行转换和目标写入可以分开实现。现有的 Oracle、MySQL 和 Doris 连接器跟随宿主一起发布，**原来的配置可以继续用，首次启动也不需要准备插件目录。**
+You can add a source, normalize status codes from different systems, or write to a new destination. Each of these steps has its own plugin interface. Oracle, MySQL, and Doris connectors ship with the host. **Existing configurations still work, and the first startup needs no plugin directory.**
 
-建议先跑一次[文件同步示例](samples/plugins/lethewake.v2.json)。这个例子只需要本机文件，不依赖任何业务库。按照 [SDK 教程](docs/plugins/SDK.md)准备本地 NuGet 包和模板后，可以在仓库外创建三个独立项目。
+Start with the [file sync example](samples/plugins/lethewake.v2.json). It runs entirely on local files. Follow the [SDK guide](docs/plugins/SDK.md) to prepare the local NuGet packages and templates, then create three standalone projects outside this repository.
 
-| 模板 | 示例 | 可以观察到什么 |
+| Template | Example | What it does |
 | --- | --- | --- |
-| `lethewake-source` | [订单文件源](samples/plugins/Example.Orders/) | 从 NDJSON 逐行读取订单，记住已经处理的文件范围。 |
-| `lethewake-transform` | [状态码转换](samples/plugins/Example.Status/) | 将 `N`、`P`、`S` 分别转换成 `new`、`paid`、`shipped`。 |
-| `lethewake-sink` | [本地账本](samples/plugins/Example.Audit/) | 按订单号保存结果，遇到中断时可以查询原批次的写入凭据。 |
+| `lethewake-source` | [Order file source](samples/plugins/Example.Orders/) | Reads orders from NDJSON one line at a time and keeps track of how much of the file it has processed. |
+| `lethewake-transform` | [Status mapping](samples/plugins/Example.Status/) | Maps `N`, `P`, and `S` to `new`, `paid`, and `shipped`. |
+| `lethewake-sink` | [Local ledger](samples/plugins/Example.Audit/) | Stores results by order ID and looks up the original batch receipt after an interruption. |
 
-第一次全量同步写入 5 张订单。追加另外 2 张后，执行一次增量同步，账本里应该有 7 张订单。再执行一次，没有新数据，账本仍然只有 7 张。你也可以在网页里配置这条管道，先预览转换结果，再执行同步。
+The first full sync writes five orders. Append two more and run an incremental sync. The ledger should now contain seven orders. Run it again without appending anything and the count should stay at seven. You can also configure this pipeline in the Web console and preview the transformed rows before running it.
 
-**插件需要由部署方明确启用。** 将包的版本和摘要写入启用清单，重启宿主后生效。插件与宿主共用进程，请只加载受信任的本地包。旧配置迁移、操作命令、兼容范围和回退步骤见[插件使用与运维](docs/plugins/OPERATIONS.md)。
+**Operators must explicitly enable each plugin.** Record the package version and digest in the plugin lock file, then restart the host. Plugins share the host process, so load only trusted local packages. See [Plugin operations](docs/plugins/OPERATIONS.md) for migration, commands, compatibility, and rollback.
 
 <a name="roadmap"></a>
 
-## 未来的扩展方向
+## Roadmap
 
-希望以后换一套业务系统或分析库时，仍然能沿用现有的进度管理、对账和故障恢复流程。新增数据库时，会分别说明能从哪里读、能往哪里写，以及哪些操作可以自动恢复。
+The goal is to keep the same checkpoint, reconciliation, and recovery workflows when switching operational databases or analytics platforms. Each connector will document which operations it supports and which failures it can recover from automatically.
 
-**以下是候选方向，目前还不能直接使用，发布顺序和时间尚未确定。**
+**These are candidates for future work. They are not available today, and the release order and dates are undecided.**
 
-| 方向 | 希望解决的问题 |
+| Area | Work under consideration |
 | --- | --- |
-| 更多数据源 | 考虑接入 PostgreSQL、SQL Server 等数据库，让这些系统里的业务表也能参与全量同步、增量读取和对账。 |
-| 更多写入目标 | 考虑支持 ClickHouse 等分析库。针对每个目标库分别验证批量写入、重复提交、更新删除和失败恢复，再说明它支持哪些操作。 |
-| 更多转换能力 | 在现有逐行变换的基础上，评估复杂字段拆分、数据质量规则和可复用的转换配置。 |
-| 更多增量读取方式 | 评估 MySQL binlog 等变更日志，让没有可靠更新时间列的表也能跟踪修改和删除。 |
+| More sources | Evaluate PostgreSQL and SQL Server for full reads, incremental reads, and reconciliation. |
+| More destinations | Evaluate analytical databases such as ClickHouse. Test batch writes, retries, updates, deletes, and recovery for each destination. |
+| More transformations | Explore splitting complex fields, applying data quality rules, and reusing transformation settings across pipelines. |
+| More ways to capture changes | Evaluate MySQL binlog and other change logs to track edits and deletes when a table lacks a reliable update timestamp. |
 
-每种新数据库都要分别验证读取、写入、故障恢复和对账能力，验证通过后再加入支持列表。
+A database joins the support matrix only after its read, write, recovery, and reconciliation capabilities have been checked individually.
 
 <a name="screenshots"></a>
 
-## 网页里可以做什么
+## Explore the Web console
 
-下面几张截图使用同一组模拟数据，点击图片可以查看原图。
+The screenshots show the Chinese interface with sample data. Click any image to open it at full size.
 
-| 同步管道 | 分区巡检 |
+| Pipelines | Partition checks |
 | :---: | :---: |
-| [![同步管道列表，显示 6 条 Oracle 和 MySQL 管道的写入行数、执行状态和巡检结果](docs/screenshots/pipelines.jpg)](docs/screenshots/pipelines.jpg) | [![工单表的巡检记录，12 月 11 日相差 47 行，12 月 10 日已补数待复核](docs/screenshots/inspections.jpg)](docs/screenshots/inspections.jpg) |
+| [![Six Oracle and MySQL pipelines with rows written, run status, and partition checks](docs/screenshots/pipelines.jpg)](docs/screenshots/pipelines.jpg) | [![Work order checks showing a 47-row discrepancy on December 11 and a December 10 repair awaiting verification](docs/screenshots/inspections.jpg)](docs/screenshots/inspections.jpg) |
 
-| 宽表视图 | SVG 视觉元素库 |
+| Wide tables | SVG library |
 | :---: | :---: |
-| [![工单生产明细宽表的两张上游表、巡检状态和结果样本](docs/screenshots/wide-table.jpg)](docs/screenshots/wide-table.jpg) | [![控制台使用的品牌字标、任务状态、分区和数据同步图标](docs/screenshots/visuals.jpg)](docs/screenshots/visuals.jpg) |
+| [![A wide table with two upstream tables, their check results, and sample rows](docs/screenshots/wide-table.jpg)](docs/screenshots/wide-table.jpg) | [![Console wordmark and icons for tasks, partitions, and data sync](docs/screenshots/visuals.jpg)](docs/screenshots/visuals.jpg) |
 
-1. 在**运行总览**中选择一张表，查看源端、Doris 和下游宽表的关系，按日期查看两边的行数和校验结果。
-2. 在**同步管道**中添加或编辑表配置，查看源表结构、样本和建议的 Doris 建表语句。
-3. 对选中的表执行全量、增量或只读巡检。发现差异时，先核对目标表和日期，再决定是否对当天补数。
-4. 在**宽表视图**中查看上游表和 SQL，部署、刷新物化视图，或执行已经配置好的 Doris 脚本。
-5. 从右上角打开任务、日志和配置，查看执行进度、取消任务、检查守护进程当前使用的配置版本。
-6. 从页脚打开 [SVG 视觉元素库](http://127.0.0.1:5080/visuals.html)，按用途查找和下载控制台使用的图标。图标、链路和分区图分别见 [symbols.svg](src/LetheWake.Host.Web/wwwroot/symbols.svg)、[visuals.js](src/LetheWake.Host.Web/wwwroot/visuals.js) 和 [visuals.css](src/LetheWake.Host.Web/wwwroot/visuals.css)。
+1. In **Overview**, select a table to see its source, Doris destination, and downstream wide tables. Choose a date to inspect row counts and checksums.
+2. In **Pipelines**, add or edit a pipeline, inspect the source schema, preview rows, and review the suggested Doris DDL.
+3. Run a full sync, an incremental sync, or **Check only**. If the check finds a discrepancy, confirm the destination table and date before rebuilding that day's partition.
+4. In **Wide tables**, review upstream tables and SQL, deploy or refresh materialized views, or run configured Doris scripts.
+5. Open **Tasks**, **Logs**, or **Config** in the top right to track progress, cancel a job, or check which configuration version the daemon is using.
+6. Open the [SVG library](http://127.0.0.1:5080/visuals.html) from the footer to browse and download icons by purpose. See [symbols.svg](src/LetheWake.Host.Web/wwwroot/symbols.svg), [visuals.js](src/LetheWake.Host.Web/wwwroot/visuals.js), and [visuals.css](src/LetheWake.Host.Web/wwwroot/visuals.css) for the icons, data flow diagrams, and partition views.
 
-控制台支持中文和英文，可以切换浅色和深色主题。页面资源随程序一起提供。**打开总览和查看管道列表不需要连接业务库。** 连接检测、读取表结构和样本、预览宽表结果以及执行同步时，程序会访问对应的数据库。
+The console supports English and Chinese, light and dark themes, and serves its assets locally. **You can browse the overview and pipeline list without connecting to your databases.** Testing connections, reading schemas and samples, previewing wide tables, and running syncs all access the relevant databases.
 
-## 如何把自己的表同步到 Doris
+## Sync your own table to Doris
 
-建议先拿一张可以重新生成的测试表试用。下面用示例中的工单表说明。一张表从哪里读、往哪里写、按什么方式同步，这些设置合在一起就是一条“管道”。
+Start with a test table you can recreate. We'll use the work order table from the sample configuration. A **pipeline** defines where to read a table, where to write it, and how to sync it.
 
-| 示例中的名称 | 在哪里使用 |
+| Name in the sample | Where to use it |
 | --- | --- |
-| `MES.WORK_ORDER` | 在 Oracle 中读取的源表 |
-| `ods_mes_work_order` | 在 Doris 中接收数据的目标表 |
-| `mes_work_order` | 在网页上选择管道，或在命令行填写 `--table` 时使用的名称 |
+| `MES.WORK_ORDER` | Source table in Oracle |
+| `ods_mes_work_order` | Destination table in Doris |
+| `mes_work_order` | Pipeline name to select in the Web console or pass to `--table` on the command line |
 
-**已经在用旧版本的用户，请先阅读[升级和回退说明](deploy/UPGRADE.md)。** 新版会同时核对管道标识和表的映射。旧配置里的名称相同，并不能说明进度可以直接沿用。
+**If you're upgrading from an earlier version, read the [upgrade and rollback guide](deploy/UPGRADE.md) first.** LetheWake now checks both the pipeline ID and the table mapping. A matching name in an older configuration is no guarantee that you can reuse the saved sync position.
 
-1. **准备配置和连接。** 另外复制一份 [lethewake.sample.json](configs/lethewake.sample.json)，保留要试用的表和对应的数据源。示例中的连接串和 Doris 密码通过环境变量提供。只使用 Oracle 时，可以删去副本中的 MySQL 表和数据源，`check` 会检查配置里的所有数据源。
-2. **确认哪几列能确定一条记录。** 示例中用 `ORDER_ID` 标识工单，用创建时间 `CREATE_TIME` 按天分区，所以 Doris 里完整的键是 `(ORDER_ID, CREATE_TIME)`。请使用创建后不会再变化的分区列，`UPDATE_TIME` 留作读取增量使用。
-3. **确定要核对的内容。** 示例用 `QTY` 核对产量，用 `ORDER_ID` 和 `STATUS` 计算校验值。如果你关心的是手工修改过的其他字段，也要把相应的字段加入 `ChecksumColumns`。
-4. **查看样本并建表。** 在管道详情里检查列、日期、中文和小数精度，查看生成的建表语句，再到 Doris 中创建目标表。可以参考[工单表及异步物化视图示例](configs/doris-4.0-ddl-template.sql)。如果只试同步一张表，先在配置副本中清空 `DownstreamMaterializedViews` 和 `WideTables`，等建好视图再接入。
-5. **先执行一次全量同步。** 全量完成后，修改测试库里的一张工单，同时更新它的 `UPDATE_TIME`，再执行增量同步。到 Doris 中检查这张工单，确认修改后的内容已经写入。
-6. **试一次只读巡检。** 在测试库里选择最近几天创建的工单，只修改 `STATUS`，保留原来的 `UPDATE_TIME`。如果只读巡检报告了这一天的差异，可以在页面上单独重建当天的分区，再做一次巡检，检查这条差异是否已经消失。
+1. **Set up the configuration and connections.** Make a copy of [lethewake.sample.json](configs/lethewake.sample.json) and keep the tables you want to try along with their sources. The sample reads the connection strings and Doris password from environment variables. If you're only using Oracle, you can remove the MySQL table and source from your copy. The `check` command tests every configured source.
+2. **Choose the key columns.** In this example, `ORDER_ID` identifies a work order and `CREATE_TIME` determines its daily partition. The full key in Doris is `(ORDER_ID, CREATE_TIME)`. Choose a partition column whose value never changes after the row is created. Reserve `UPDATE_TIME` for incremental reads.
+3. **Decide what to compare.** The sample compares total production quantities using `QTY` and computes a checksum from `ORDER_ID` and `STATUS`. To detect manual edits to other fields, add those fields to `ChecksumColumns`.
+4. **Preview the data and create the table.** Open **Pipeline details** and check the columns, dates, Chinese characters, and decimal precision in the sample. Review the generated DDL, then create the destination table in Doris. See the [example work order table and asynchronous materialized view](configs/doris-4.0-ddl-template.sql). To try syncing just one table, clear `DownstreamMaterializedViews` and `WideTables` in your copy of the configuration. Add them back after you create the view.
+5. **Run a full sync first.** Once it finishes, edit a work order in the test database and update its `UPDATE_TIME` at the same time. Run an incremental sync, then look up the work order in Doris to verify that the changes arrived.
+6. **Try a read-only partition check.** In the test database, choose a work order created in the last few days. Change only `STATUS` and leave `UPDATE_TIME` untouched. Select **Check only** in the Web console. If the report shows a mismatch for that day, select **Rebuild** on that day's row and confirm the date. Run the check again to verify that the mismatch is gone.
 
-**全量同步会按完整的键写入数据，目标表里多出来的行仍可能保留。** 如果源表里已经删除了一条记录，可以通过按日巡检找出差异，再重建对应分区。没有分区列的表会跳过按日巡检，需要另行核对。
+**A full sync writes rows using the full key. Extra rows in the destination table can remain.** If someone deletes a source row, use a daily partition check to find the mismatch, then rebuild the affected partition. LetheWake skips daily checks for tables without a partition column. You'll need to verify those tables separately.
 
-### 也可以用命令行操作
+### Run the same steps from the command line
 
-下面以 Bash 为例，假设已经把发布后的 `lethewake` 放到 `PATH` 中，并加载好连接环境变量。从源码运行时，可以把开头的 `lethewake` 换成 `dotnet run --project src/LetheWake.Host.Cli -c Release --no-build --`，配置文件请填写绝对路径。
+These Bash examples assume that the published `lethewake` executable is on your `PATH` and that you've set the connection environment variables. To run from source, replace the leading `lethewake` in each command with `dotnet run --project src/LetheWake.Host.Cli -c Release --no-build --` and use an absolute path to the configuration file.
 
 ```bash
 CFG=/etc/lethewake/lethewake.json
@@ -205,7 +211,7 @@ lethewake describe --config "$CFG" --table "$TABLE" --ddl
 lethewake preview --config "$CFG" --table "$TABLE" --limit 20
 ```
 
-`describe --ddl` 只会把建表语句打印出来。确认目标表已经创建好，再按需分别执行下面的命令。
+`describe --ddl` only prints the table creation statement. Make sure you've created the destination table before running any of the following commands. Run each one as needed.
 
 ```bash
 lethewake sync-full --config "$CFG" --table "$TABLE"
@@ -214,54 +220,54 @@ lethewake inspect --config "$CFG" --table "$TABLE" --no-heal
 lethewake pending --config "$CFG" --table "$TABLE"
 ```
 
-`inspect --no-heal` 只检查差异。命令执行成功时也可能有不一致或跳过的分区，请看报告里的具体日期和原因。`pending` 可以查看未导入的旧进度、等待核实的写入批次和还没有完成的后续操作。
+`inspect --no-heal` only checks for differences. The command can succeed even if some partitions differ or were skipped. Check the report for the dates and reasons. Use `pending` to see older sync positions awaiting import, batches whose writes still need verification, and unfinished follow-up tasks.
 
-## 同步过程中会发生什么
+## What happens during a sync
 
-下面是当前版本的数据流。业务数据写入 Doris，SQLite 单独记录每批数据处理到了哪里。
+Here's how data flows in the current version. Doris stores the business data. A separate SQLite database tracks the progress of each batch.
 
 ```mermaid
 flowchart LR
     O[Oracle] --> L[LetheWake]
     M[MySQL] --> L
-    L -->|Stream Load| D[Doris 基表]
-    D --> V[物化视图与宽表]
-    L <-->|批次与进度| S[(SQLite)]
+    L -->|Stream Load| D[Doris base tables]
+    D --> V[Materialized views and wide tables]
+    L <-->|Batches and progress| S[(SQLite)]
 ```
 
-一张表可以分成很多批写入。假设前面几批都写完了，最后一批发送后网络断开，这时程序还不知道 Doris 有没有收到最后一批。每批发送前，LetheWake 都会记录这批数据的标签、范围、行数和摘要。下次运行时，程序会按原来的标签查询结果。即使 Doris 已经返回 `VISIBLE`，如果还核实不了写入行数，程序也会保留原来的同步进度。
+LetheWake can write a table in many batches. Suppose the first few batches finish and the network drops just after LetheWake sends the last one. Did Doris receive it? Before sending each batch, LetheWake records its label, range, row count, and digest. On the next run, LetheWake looks up the result using the original label. Even if Doris reports `VISIBLE`, LetheWake keeps the previous sync position until it can verify the row count.
 
-所有批次都已可见、行数吻合且没有过滤行后，程序会把新的同步进度、源端确认和下游刷新待办一起写入本机的 SQLite。假如这时程序退出了，下次启动同步时还会继续处理未完成的操作。多步 SQL 脚本执行到一半时，已经执行过的部分可能会产生重复结果，这种情况需要人工核实。
+Once all batches are visible, the row counts match, and the filtered row count is zero, LetheWake saves the new sync position in local SQLite together with pending source acknowledgments and downstream refresh tasks. If the process exits at that point, the next sync resumes unfinished work. If a multi-step SQL script stops partway through, rerunning completed steps can duplicate their effects. You'll need to verify the results manually.
 
-修复分区时，程序先把当天的数据写进临时分区，核对临时分区和源端数据，确认一致后再替换正式分区。替换完成后还会重新检查正式分区。页面会保留修复前的差异，方便对照复核结果。
+To rebuild a partition, LetheWake first loads that day's data into a temporary partition and compares it with the source. It replaces the live partition only if the data matches, then checks the live partition again. The Web console keeps the original mismatch visible so you can compare it with the verification result.
 
-## 仓库里包含什么
+## What's in the repository
 
-| 内容 | 用途 |
+| Component | What it does |
 | --- | --- |
-| [命令行和守护进程](src/LetheWake.Host.Cli/) | 单次执行同步、预览、巡检，也可以定时运行 |
-| [网页控制台](src/LetheWake.Host.Web/) | 在浏览器中管理管道、查看差异和执行任务，前端使用原生 JavaScript 模块 |
-| [独立监控程序](src/LetheWake.Host.Watchdog/) | 读取心跳和任务进展，在主进程退出或长时间没有进展时告警 |
-| [数据结构和接口](src/LetheWake.Contracts/) | 定义源表、读取范围、同步进度、批次回执和恢复记录 |
-| [同步引擎](src/LetheWake.Core/) | 负责分片读写、对账、恢复和下游联动 |
-| [数据库适配器](src/Adapters/) | 连接 Oracle、MySQL、Doris 和本机 SQLite |
-| [插件宿主](src/LetheWake.PluginHost/) · [SDK](sdk/) | 加载已启用的包、隔离依赖，提供开发模板和合约测试 |
-| [测试代码](tests/LetheWake.Tests/) | 包含模拟源库、Doris 回执、分区修复和[进程重启测试](tests/LetheWake.RecoveryProbe/) |
+| [CLI and daemon](src/LetheWake.Host.Cli/) | Run one-off syncs, previews, and partition checks, or schedule recurring jobs |
+| [Web console](src/LetheWake.Host.Web/) | Manage pipelines, review differences, and run tasks in a browser. The frontend uses native JavaScript modules |
+| [Standalone watchdog](src/LetheWake.Host.Watchdog/) | Monitor heartbeats and task progress. Send alerts if the main process exits or stops making progress for too long |
+| [Data structures and interfaces](src/LetheWake.Contracts/) | Define source tables, read ranges, sync positions, batch receipts, and recovery records |
+| [Sync engine](src/LetheWake.Core/) | Read and write data in chunks, reconcile partitions, recover interrupted syncs, and trigger downstream operations |
+| [Database adapters](src/Adapters/) | Connect to Oracle, MySQL, Doris, and local SQLite |
+| [Plugin host](src/LetheWake.PluginHost/) · [SDK](sdk/) | Load enabled packages, isolate dependencies, and provide development templates and contract tests |
+| [Tests](tests/LetheWake.Tests/) | Cover simulated source databases, Doris load responses, partition rebuilds, and [process restarts](tests/LetheWake.RecoveryProbe/) |
 
-## 想了解实现，可以从哪里开始
+## Where to start reading the code
 
-如果想看一次全量同步怎样接到增量同步，可以打开 [SyncEngineServiceTests.cs](tests/LetheWake.Tests/SyncEngineServiceTests.cs) 中第一个测试，在 [RunTableSyncAsync](src/LetheWake.Core/SyncEngineService.cs) 打一个断点。前面运行的 5 行工单示例就是这个测试。代码中经常出现的 `watermark` 指上一次已经确认的同步位置，可以是时间，也可以是日志序号。
+To see how a full sync leads into an incremental sync, open the first test in [SyncEngineServiceTests.cs](tests/LetheWake.Tests/SyncEngineServiceTests.cs) and set a breakpoint in [RunTableSyncAsync](src/LetheWake.Core/SyncEngineService.cs). This is the 5-row work order example you ran earlier. The `watermark` you'll see throughout the code is the last confirmed sync position. It can be a timestamp or a log sequence number.
 
-如果主要想修改页面，从 [index.html](src/LetheWake.Host.Web/wwwroot/index.html) 和 [app.js](src/LetheWake.Host.Web/wwwroot/app.js) 开始看。比如同一天两边行数相同，为什么总览仍然提示有差异，可以对照 [model.js](src/LetheWake.Host.Web/wwwroot/model.js) 和[前端测试](tests/web-console.test.mjs)。中英文文案在 [Localization](src/LetheWake.Core/Localization/) 中统一维护。
+To work on the Web console, start with [index.html](src/LetheWake.Host.Web/wwwroot/index.html) and [app.js](src/LetheWake.Host.Web/wwwroot/app.js). For example, why might **Overview** flag a mismatch when both sides have the same row count for a day? Compare [model.js](src/LetheWake.Host.Web/wwwroot/model.js) with the [frontend tests](tests/web-console.test.mjs). Both English and Chinese strings live in [Localization](src/LetheWake.Core/Localization/).
 
-如果想接入新的源库，可以先看 [`ISourceAdapter`](src/LetheWake.Contracts/Interfaces.cs) 和 [MySQL 的实现](src/Adapters/LetheWake.Sources.MySql/MySqlSourceAdapter.cs)。数据库驱动和连接逻辑放在适配器里。同步引擎只依赖 Contracts，通过 `SplitSpec` 描述要读取的范围，具体 SQL 由 [Translation](src/LetheWake.Core/Translation/) 中的方言生成器输出。依赖关系和 SQL 的范围有专门的[架构测试](tests/LetheWake.Tests/ArchitectureTests.cs)。
+To add a source database, start with [`ISourceAdapter`](src/LetheWake.Contracts/Interfaces.cs) and the [MySQL implementation](src/Adapters/LetheWake.Sources.MySql/MySqlSourceAdapter.cs). Keep database drivers and connection logic in the adapter. The sync engine depends only on Contracts and uses `SplitSpec` to describe the range to read. Dialect-specific writers in [Translation](src/LetheWake.Core/Translation/) generate the SQL. [Architecture tests](tests/LetheWake.Tests/ArchitectureTests.cs) enforce the dependency rules and restrict where SQL can appear.
 
-开发外置组件时，从[共享接口](src/LetheWake.Contracts/Plugins/V1/PluginContracts.cs)和[可选能力](src/LetheWake.Contracts/Plugins/V1/OptionalCapabilities.cs)开始。写入端通过 `ISinkConnector` 提供批次编码、写入和原标签查证。已有的 [`IDorisSink`](src/LetheWake.Contracts/Interfaces.cs) 仍可注入。一个目标能接收数据，并不意味着它支持原子替换分区或刷新物化视图。网页和命令行会按实际能力判断哪些操作可用。
+To develop a plugin, start with the [shared interfaces](src/LetheWake.Contracts/Plugins/V1/PluginContracts.cs) and [optional capabilities](src/LetheWake.Contracts/Plugins/V1/OptionalCapabilities.cs). A sink exposes a write session through `ISinkConnector`. The session encodes and writes batches and verifies each write using the original batch label. You can still inject the existing [`IDorisSink`](src/LetheWake.Contracts/Interfaces.cs). A sink that accepts writes may lack support for atomic partition replacement or materialized view refreshes. The Web console and CLI use each sink's capabilities to determine which operations are available.
 
 <details>
-<summary>举个例子，工单数量和产量都一样，程序怎么发现状态变了？</summary>
+<summary>How can LetheWake detect a status change when the work order count and total output match?</summary>
 
-假设源端与 Doris 各有 100 张工单，总产量都是 500，但包含工单状态的哈希不同。把下面的方法加入 [`PartitionDifferTests`](tests/LetheWake.Tests/PartitionDifferTests.cs) 类，就可以试试这种情况。
+Suppose the source and Doris each have 100 work orders with a total output of 500, but their hashes differ because the hash includes the work order status. To try this case, add the following method to the [`PartitionDifferTests`](tests/LetheWake.Tests/PartitionDifferTests.cs) class.
 
 ```csharp
 [Fact]
@@ -282,41 +288,41 @@ public void Diff_DetectsChangedStatusWhenTotalsMatch()
 dotnet test tests/LetheWake.Tests -c Release --filter "FullyQualifiedName~PartitionDifferTests"
 ```
 
-加上这个用例后，预期有 **2 个测试通过**。`101` 和 `102` 代表两边已经算好的哈希。把两者改成相同的值再运行，`Assert.Single` 就会失败，因为没有检测到差异。恢复原值后测试会再次通过。
+With the new test in place, you should see **2 tests pass**. The values `101` and `102` stand for the hashes already computed on each side. Set them to the same value and rerun the tests. `Assert.Single` will fail because no difference was detected. Restore the original values and the test will pass again.
 
-想追到哈希的来源，可以从[示例配置](configs/lethewake.sample.json)中的 `ChecksumColumns` 读到[分区指纹 SQL 生成器](src/LetheWake.Core/Translation/FingerprintSqlWriter.cs)。
+To trace how LetheWake computes the hash, follow `ChecksumColumns` from the [sample configuration](configs/lethewake.sample.json) to the [partition fingerprint SQL writer](src/LetheWake.Core/Translation/FingerprintSqlWriter.cs).
 
 </details>
 
 <details>
-<summary>按功能查找对应的实现和测试</summary>
+<summary>Find the implementation and tests for a feature</summary>
 
-| 想了解什么 | 实现 | 配套测试 |
+| Question | Implementation | Tests |
 | --- | --- | --- |
-| 换了目标表，为什么要重新初始化？ | [管道身份与映射](src/LetheWake.Core/Planning/TablePlan.cs) | [PipelineStateTests](tests/LetheWake.Tests/PipelineStateTests.cs) |
-| 一批写完，另一批还在执行，会发生什么？ | [批次传输与确认](src/LetheWake.Core/Pipeline/TransferPipeline.cs) | [BatchSafetyTests](tests/LetheWake.Tests/BatchSafetyTests.cs) |
-| 怎样发现工单状态悄悄变了？ | [分区差异判断](src/LetheWake.Core/PartitionDiffer.cs) | [PartitionDifferTests](tests/LetheWake.Tests/PartitionDifferTests.cs) |
-| 替换分区时断线了，如何恢复？ | [分区修复](src/LetheWake.Core/Reconciliation/PartitionRepair.cs) | [PartitionRecoveryTests](tests/LetheWake.Tests/PartitionRecoveryTests.cs) |
-| 基表已写入，刷新视图前进程退出了怎么办？ | [持久化待办与补偿](src/LetheWake.Core/Recovery/DownstreamWork.cs) | [ProcessRecoveryTests](tests/LetheWake.Tests/ProcessRecoveryTests.cs) |
-| 在哪里修改控制台的差异展示？ | [前端状态判断](src/LetheWake.Host.Web/wwwroot/model.js) · [总览](src/LetheWake.Host.Web/wwwroot/overview.js) | [Web 控制台测试](tests/web-console.test.mjs) |
+| Why do I need to reinitialize after changing the destination table? | [Pipeline identity and mapping](src/LetheWake.Core/Planning/TablePlan.cs) | [PipelineStateTests](tests/LetheWake.Tests/PipelineStateTests.cs) |
+| What happens if one batch finishes while another is still running? | [Batch transfer and confirmation](src/LetheWake.Core/Pipeline/TransferPipeline.cs) | [BatchSafetyTests](tests/LetheWake.Tests/BatchSafetyTests.cs) |
+| How does LetheWake detect a work order status change that a sync missed? | [Partition comparison](src/LetheWake.Core/PartitionDiffer.cs) | [PartitionDifferTests](tests/LetheWake.Tests/PartitionDifferTests.cs) |
+| How does recovery work if the connection drops during partition replacement? | [Partition rebuilds](src/LetheWake.Core/Reconciliation/PartitionRepair.cs) | [PartitionRecoveryTests](tests/LetheWake.Tests/PartitionRecoveryTests.cs) |
+| What if the process exits after writing to the base table but before refreshing the view? | [Saving and resuming downstream tasks](src/LetheWake.Core/Recovery/DownstreamWork.cs) | [ProcessRecoveryTests](tests/LetheWake.Tests/ProcessRecoveryTests.cs) |
+| Where can I change how the console displays mismatches? | [Frontend state logic](src/LetheWake.Host.Web/wwwroot/model.js) · [Overview](src/LetheWake.Host.Web/wwwroot/overview.js) | [Web console tests](tests/web-console.test.mjs) |
 
 </details>
 
-### 如何运行测试
+### Run the tests
 
-前面的同步示例只运行了一个测试。需要检查整个项目时，在源码目录中运行下面两条命令。部分 .NET 测试会在本机临时启动 HTTP 服务。网页测试需要 Node.js，直接运行即可，不需要安装 npm 包。
+The earlier sync example ran just one test. To check the whole project, run both commands from the repository root. Some .NET tests start a temporary HTTP server on your machine. The Web console tests require Node.js and run without installing any npm packages.
 
 ```bash
 dotnet test LetheWake.slnx -c Release
 node --test tests/web-console.test.mjs
 ```
 
-如果想了解程序在写入后突然退出会怎么样，可以看[进程恢复测试](tests/LetheWake.Tests/ProcessRecoveryTests.cs)。测试会在指定步骤结束专门启动的子进程，再用同一份 SQLite 状态库重新启动。远端写入和刷新结果由测试程序模拟。
+To see what happens if the process exits abruptly after a write, look at the [process recovery tests](tests/LetheWake.Tests/ProcessRecoveryTests.cs). They terminate a dedicated child process at a specified step and restart it with the same SQLite state database. The test harness simulates the results of remote writes and refreshes.
 
 <details>
-<summary>使用 Docker 在本机启动 MySQL 8.4 和 Doris 4.1.3</summary>
+<summary>Run MySQL 8.4 and Doris 4.1.3 locally with Docker</summary>
 
-仓库提供了[本地 Docker Compose 配置](deploy/docker-compose.synthetic.yml)。它只启动两个数据库服务。试跑真实同步还需建表、准备样本数据并调整连接地址。默认映射端口为 MySQL `13306`、Doris FE HTTP `18030`、BE HTTP `18040` 和查询端口 `19030`。
+The [local Docker Compose file](deploy/docker-compose.synthetic.yml) starts only the two database services. To try a real sync, you'll also need to create tables, load sample data, and adjust the connection addresses. The default host ports are `13306` for MySQL, `18030` for Doris FE HTTP, `18040` for BE HTTP, and `19030` for Doris queries.
 
 ```bash
 docker compose -f deploy/docker-compose.synthetic.yml up -d
@@ -324,71 +330,73 @@ docker compose -f deploy/docker-compose.synthetic.yml up -d
 
 </details>
 
-## 部署和日常使用
+<a name="deployment"></a>
 
-如果只在本机偶尔同步一次，直接用前面的命令即可。需要长期定时运行时，再单独启动守护进程。沿用前面 Bash 里的配置文件路径和管道名称，下面的命令把增量同步间隔设为 60 秒，巡检间隔设为 30 分钟。
+## Deployment and daily operations
+
+For occasional local syncs, use the commands above. To run on a schedule, start the daemon as a separate process. This command uses the config path and pipeline name from the earlier Bash example to run incremental syncs every 60 seconds and partition checks every 30 minutes.
 
 ```bash
 lethewake daemon --config "$CFG" --table "$TABLE" --interval-seconds 60 --inspect-minutes 30
 ```
 
-省略 `--table` 会处理配置中的所有表，请先逐表完成初始化。`HotWindowDays` 默认检查包含今天在内的 7 天。需要轮流检查更早的数据时，填写 `ColdStartDay` 和每轮检查的天数 `ColdDaysPerRun`。检查到最近的日期后，会从原来的起点重新开始。
+Omitting `--table` includes every table in the configuration. Initialize each table first. By default, `HotWindowDays` covers the last 7 days, including today. To check older data in rotation, set `ColdStartDay` and specify how many days to check per run in `ColdDaysPerRun`. Once the checks reach the most recent date, they start over at the original date.
 
-使用控制台和守护进程管理同一批表时，请让两个程序读取同一份配置，并把 `StateDbPath` 和 `Logging.LogDirectory` 填写成绝对路径。共享状态目录的进程可以避免同时写入同一张目标表，使用独立状态目录的两台机器无法通过这把锁协调写入。
+If the Web console and daemon manage the same tables, point both to the same config file and use absolute paths for `StateDbPath` and `Logging.LogDirectory`. Processes that share a state directory use a lock to prevent concurrent writes to the same destination table. That lock cannot coordinate writes across machines with separate state directories.
 
-在页面上保存配置后，守护进程会在下一轮开始时检查新版本。如果修改了项目名、状态库路径、心跳路径或日志设置，请按页面提示重启。
+When you save changes in the Web console, the daemon checks for a new configuration at the start of its next cycle. If you change the project name, state database path, heartbeat path, or logging settings, follow the restart instructions in the console.
 
-**第一次接入自己的库时，建议先保留只读巡检和源日志。** 确认补数结果符合预期后，再考虑启用自动修复。下面各项可以单独展开查看。已有环境的迁移、回放和回退步骤见[升级指南](deploy/UPGRADE.md)。
+**When you first connect your own databases, keep partition checks read-only and retain the source logs.** Verify the backfill results before enabling automatic repairs. Expand the sections below as needed. For migration, replay, and rollback instructions for existing deployments, see the [upgrade guide](deploy/UPGRADE.md).
 
 <details>
-<summary>连接配置和第一次同步的起点</summary>
+<summary>Connections and the starting point for the first sync</summary>
 
-| 配置项 | 如何填写 |
+| Setting | What to configure |
 | --- | --- |
-| `Sources` | Oracle 和 MySQL 分别通过 `MES_ORACLE_CONN`、`WMS_MYSQL_CONN` 读取连接串。`check` 会检查配置中的所有源。 |
-| `Doris` | 填写 FE HTTP 地址、查询主机和端口、库名及专用账号。密码通过 `DORIS_PASSWORD` 提供。直连 BE 时还需填写 `BeHttpEndpoints`，保留 FE 地址供查证。 |
-| `ProjectName`、`PipelineId` | 选定后保持稳定。改展示名时保留原 ID。多个地址指向同一实例时，明确配置源 `InstanceId` 和目标 `ClusterId`。 |
-| `Limits` | 在同一状态目录内协调并发管道数、单源读取和写入并发。缓冲预算按批量估算，实际内存还包括驱动、压缩和运行时开销。 |
-| `PrimaryKeys`、`PartitionColumn` | 使用可证明唯一的键。按天分区时选不可变的创建时间，并纳入实际投影。示例完整目标键为 `(ORDER_ID, CREATE_TIME)`。 |
-| `Columns`、`UpdateTimeColumn` | 空列清单会探测全部列。指定投影时需包含完整键，按时间增量还需包含更新时间列。 |
-| `ChecksumColumns`、`ChecksumNumericColumn` | 选择能识别业务变化的列。非空分区修复至少需要一种校验值。只比较行数无法发现等行数改值。 |
-| `DownstreamMaterializedViews`、`WideTables` | 首次只验证基表时，清空尚未部署的下游引用和对应宽表配置。联动前先在 Doris 创建并核对目标视图。 |
+| `Sources` | Supply the Oracle connection string in `MES_ORACLE_CONN` and the MySQL connection string in `WMS_MYSQL_CONN`. The `check` command checks all configured sources. |
+| `Doris` | Set the FE HTTP endpoint, query host and port, database name, and a dedicated user account. Supply the password in `DORIS_PASSWORD`. For direct BE connections, also set `BeHttpEndpoints` and keep the FE endpoint for verification. |
+| `ProjectName`, `PipelineId` | Keep both stable once assigned. Preserve the original ID when changing the display name. If multiple addresses point to one instance, explicitly set the source `InstanceId` and destination `ClusterId`. |
+| `Limits` | Set concurrency limits for pipelines, reads per source, and writes across processes sharing a state directory. The buffer budget is an estimate based on batch size. Actual memory use also includes driver, compression, and runtime overhead. |
+| `PrimaryKeys`, `PartitionColumn` | Choose a key you can verify is unique. For daily partitions, use an immutable creation timestamp and include it in the projected columns. The full destination key in the example is `(ORDER_ID, CREATE_TIME)`. |
+| `Columns`, `UpdateTimeColumn` | Leave the column list empty to discover all columns. An explicit projection must include the full key. For timestamp-based incremental syncs, also include the update timestamp column. |
+| `ChecksumColumns`, `ChecksumNumericColumn` | Choose columns that capture changes to business data. Rebuilding a nonempty partition requires at least one checksum. Row counts alone cannot detect changed values when the count stays the same. |
+| `DownstreamMaterializedViews`, `WideTables` | If you start by testing only the base tables, remove references to any undeployed downstream views and their corresponding wide table configurations. Create and verify the views in Doris before enabling downstream updates. |
 
-源账号需要读表和读取相关元数据的权限。Oracle 可使用 `ROWID` 物理块分片，字典权限不足时依次尝试时间区间、数值主键区间或全表扫描。Doris 账号按用途配置导入、查询、分区操作和视图权限。
+The source account needs read access to the tables and their metadata. Oracle can split reads by physical block using `ROWID`. If the account lacks the required data dictionary privileges, LetheWake tries time ranges, then numeric primary key ranges, then a full table scan. Grant the Doris account the privileges it needs for loads, queries, partition operations, and views.
 
-`Initialization` 只在没有兼容进度时生效。成功完成的空表全量也会记录起点。
+`Initialization` applies only when there is no compatible saved progress. Even a successful full sync of an empty table records a starting point.
 
-| 策略 | 适用情况 |
+| Strategy | When to use it |
 | --- | --- |
-| `RequireFull` | 默认。先执行 `sync-full`，再启动增量。 |
-| `FromTime` | 已有历史数据，使用带时区偏移的 `InitialTime` 指定时间起点。 |
-| `FromNow` | 只接收从首次捕获的源库时间开始的变化。重启后沿用已保存的起点。 |
-| `FromSequence` | Oracle 日志增量。`InitialSequence` 是已处理的最后序号，从其后开始读取。 |
+| `RequireFull` | The default. Run `sync-full` before starting incremental syncs. |
+| `FromTime` | If historical data is already in place, set `InitialTime` to a timestamp with a time zone offset. |
+| `FromNow` | Accept changes only from the first recorded source database time onward. Restarts reuse the saved starting point. |
+| `FromSequence` | For Oracle log-based incremental syncs, set `InitialSequence` to the last sequence number already processed. Reads start after that number. |
 
 </details>
 
 <details>
-<summary>Oracle 变更日志与删除处理</summary>
+<summary>Oracle change logs and deletes</summary>
 
-`UpdateTime` 适合每次变更都可靠更新同一时间列的表。回溯窗口之外的迟交事务、未更新时间的人工改数和物理删除可能漏过，需通过历史巡检或日志补足。
+Use `UpdateTime` for tables where every change reliably updates the same timestamp column. This method can miss transactions that commit after the lookback window, manual edits that leave the timestamp unchanged, and physical deletes. Use historical partition checks or change logs to catch them.
 
-`OracleMlog` 按序号有界读取日志，按完整目标键处理更新和删除。假设源主键为 `ORDER_ID`，`CREATE_TIME` 是主键之外的不可变分区列，可由 DBA 核对后创建以下日志。
+`OracleMlog` reads bounded ranges of log entries by sequence number and uses the full destination key for updates and deletes. In this example, `ORDER_ID` is the source primary key and `CREATE_TIME` is an immutable partition column outside that key. After verifying these assumptions, the DBA can create the log with the following statement.
 
 ```sql
 CREATE MATERIALIZED VIEW LOG ON MES.WORK_ORDER
 WITH PRIMARY KEY, SEQUENCE (CREATE_TIME) INCLUDING NEW VALUES;
 ```
 
-设置 `OracleMlogTable` 并核实已消费序号。长事务、回滚和跨表取号可能产生序号缺口，遇到缺口会暂停推进和清理。只有确认日志独占且可以回放后，才考虑同时开启 `DedicatedOracleMlog` 和 `PurgeOracleMlogAfterSync`。详见[日志试点与回退条件](deploy/UPGRADE.md)。
+Set `OracleMlogTable` and verify the last sequence number processed. Long-running transactions, rollbacks, and sequence allocation across tables can leave gaps. When LetheWake encounters a gap, it stops advancing the checkpoint and pauses log cleanup. Only consider enabling both `DedicatedOracleMlog` and `PurgeOracleMlogAfterSync` once you have confirmed that LetheWake has exclusive use of the log and that you can replay it. See [Oracle log pilot and rollback criteria](deploy/UPGRADE.md).
 
 </details>
 
 <details>
-<summary>发布程序、Linux 服务与 Windows 托管</summary>
+<summary>Publishing, Linux services, and Windows hosting</summary>
 
-### 发布程序
+### Publishing
 
-从仓库根目录用 PowerShell 发布。以下命令生成 Linux x64 自包含包。目标机无需单独安装 .NET，仍需 ICU、时区数据和系统原生库。Web 包还需保留 `wwwroot/`。
+Run these PowerShell commands from the repository root to publish self-contained Linux x64 packages. The destination host needs ICU, time zone data, and native system libraries. No separate .NET installation is required. Keep `wwwroot/` with the Web package.
 
 ```powershell
 $publish = @(
@@ -401,29 +409,29 @@ dotnet publish src/LetheWake.Host.Web @publish -p:LetheWakeTargets=all -o artifa
 dotnet publish src/LetheWake.Host.Watchdog @publish -o artifacts/linux-x64-watchdog
 ```
 
-CLI 和 Web 的 `LetheWakeTargets` 可改为 `mysql+doris` 或 `oracle+doris`。前者不打包 Oracle 驱动，后者不打包 MySQL 源适配器，但保留 Doris 查询所需的 MySqlConnector。Watchdog 无数据库适配器依赖。
+For the CLI and Web packages, you can set `LetheWakeTargets` to `mysql+doris` or `oracle+doris`. The first excludes the Oracle driver. The second excludes the MySQL source adapter but keeps MySqlConnector for Doris queries. Watchdog has no database adapter dependencies.
 
 ### Linux
 
-将三个发布目录中的文件复制到 `/opt/lethewake/`。若部署 Web，同时复制完整的 `wwwroot/`。给已部署的程序添加执行权限，并让运行账号能够读取配置、写入状态和日志目录。通过 Web 保存配置还需要配置目录的写权限。
+Copy the contents of all three publish directories to `/opt/lethewake/`. If you deploy the Web console, include the entire `wwwroot/` directory. Mark the deployed binaries as executable. Give the service account read access to the config file and write access to the state and log directories. Saving changes in the Web console also requires write access to the config directory.
 
-| 路径 | 用途 |
+| Path | Purpose |
 | --- | --- |
-| `/etc/lethewake/lethewake.json` | 由[示例配置](configs/lethewake.sample.json)复制并调整 |
-| `/etc/lethewake/secrets.env` | 服务读取的环境变量文件，限制为运行账号可读，权限 `600` |
-| `/var/lib/lethewake/lethewake.state.db` | `StateDbPath`，其目录同时存放锁文件和默认心跳文件 |
-| `/var/log/lethewake` | `Logging.LogDirectory`，分别记录主程序、Web 和 Watchdog 日志 |
+| `/etc/lethewake/lethewake.json` | A copy of the [sample configuration](configs/lethewake.sample.json) adapted to your environment |
+| `/etc/lethewake/secrets.env` | Environment file for the services. Restrict access to the service account with mode `600`. |
+| `/var/lib/lethewake/lethewake.state.db` | `StateDbPath`. The same directory holds the lock files and the default heartbeat file. |
+| `/var/log/lethewake` | `Logging.LogDirectory`. The main process, Web console, and Watchdog each write separate logs. |
 
-环境文件示例如下。按实际使用的源填写，连接串整体加引号，避免 Bash 把空格和分号解释为命令分隔。告警默认关闭，启用时设置 `Alerts.Channel`（如 `WeCom`、`DingTalk` 或 `Feishu`）并通过 `WebhookUrlEnv` 指定环境变量。
+Adapt this environment file to the sources you use. Quote each connection string in full so Bash treats spaces and semicolons as part of the value. Alerts are off by default. To enable them, set `Alerts.Channel` to a channel such as `WeCom`, `DingTalk`, or `Feishu` and set `WebhookUrlEnv` to the name of the environment variable that holds the webhook URL.
 
 ```bash
-MES_ORACLE_CONN='User Id=mes_ro;Password=<替换>;Data Source=10.0.0.10:1521/ORCL;'
-WMS_MYSQL_CONN='Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=<替换>;'
-DORIS_PASSWORD='<替换>'
-LETHEWAKE_ALERT_WEBHOOK='<替换>'
+MES_ORACLE_CONN='User Id=mes_ro;Password=<replace-me>;Data Source=10.0.0.10:1521/ORCL;'
+WMS_MYSQL_CONN='Server=10.0.0.20;Port=3306;Database=wms;Uid=wms_ro;Pwd=<replace-me>;'
+DORIS_PASSWORD='<replace-me>'
+LETHEWAKE_ALERT_WEBHOOK='<replace-me>'
 ```
 
-手动操作时，以能读取该文件的账号运行。时区应与源数据的业务时钟一致。下例在程序目录启动 Web，仅监听本机回环地址。远程访问时通过部署环境的鉴权代理转发。
+For manual runs, use an account that can read this file. Match the time zone to the business time zone of the source data. This example starts the Web console from the installation directory and binds it only to the loopback address. For remote access, route requests through an authenticating proxy in your deployment environment.
 
 ```bash
 cd /opt/lethewake
@@ -435,7 +443,7 @@ set +a
 ./lethewake-web --config /etc/lethewake/lethewake.json --urls http://127.0.0.1:5080
 ```
 
-**启用 systemd 前，先完成配置内所有表的初始化，停止手动运行的守护进程。** [主服务](deploy/lethewake.service)没有限定单表，使用 60 秒同步间隔和 30 分钟巡检间隔。以下命令在含 `deploy/` 的目录执行。
+**Before enabling systemd, initialize all configured tables and stop any daemon you started manually.** The [main service](deploy/lethewake.service) runs syncs every 60 seconds and partition checks every 30 minutes for all configured tables. Run these commands from the directory containing `deploy/`.
 
 ```bash
 sudo cp deploy/lethewake.service deploy/lethewake-notify@.service \
@@ -447,11 +455,11 @@ sudo systemctl list-timers lethewake-watchdog.timer
 sudo journalctl -u lethewake.service -f
 ```
 
-[定时器](deploy/lethewake-watchdog.timer)每分钟触发一次[独立检查](deploy/lethewake-watchdog.service)。[故障通知单元](deploy/lethewake-notify@.service)在主服务进入失败状态时读取最近 30 行服务日志并调用 `notify-crash`。这些单元不包含 Web 服务。
+The [timer](deploy/lethewake-watchdog.timer) runs an [independent check](deploy/lethewake-watchdog.service) every minute. If the main service enters the failed state, the [failure notification unit](deploy/lethewake-notify@.service) reads the last 30 lines of the service journal and calls `notify-crash`. These units do not include a service for the Web console.
 
 ### Windows
 
-把发布参数中的 `linux-x64` 换为 `win-x64`，并使用单独的输出目录。通过任务计划程序或 NSSM 托管常驻进程。[install-windows-service.ps1](deploy/install-windows-service.ps1) 只检查可执行文件并打印建议命令，实际注册由托管工具完成。
+Replace `linux-x64` with `win-x64` in the publish arguments and use separate output directories. Use Task Scheduler or NSSM to keep the process running. [install-windows-service.ps1](deploy/install-windows-service.ps1) only checks the executable and prints suggested commands. Use your chosen hosting tool to register the process.
 
 ```powershell
 C:\opt\lethewake\lethewake.exe daemon --config C:\opt\lethewake\lethewake.json --interval-seconds 60 --inspect-minutes 30
@@ -460,46 +468,50 @@ C:\opt\lethewake\lethewake.exe daemon --config C:\opt\lethewake\lethewake.json -
 </details>
 
 <details>
-<summary>CLI、Watchdog 命令与 Web API</summary>
+<summary>Command reference for the CLI, Watchdog, and Web API</summary>
 
-### CLI 和 Watchdog
+### CLI and Watchdog
 
-CLI 可加 `--lang zh-CN` 或 `--lang en-US`。退出码 `0` 表示执行成功，`1` 表示执行失败，`2` 表示参数或配置错误，`130` 表示取消。**巡检成功仍可能有差异或跳过项**，应读取报告中的差异数和复核结果。
+Pass `--lang zh-CN` or `--lang en-US` to the CLI to select a language. Exit code `0` means success, `1` means execution failed, `2` indicates invalid arguments or configuration, and `130` means cancellation. **A successful partition check can still report discrepancies or skipped items.** Review the discrepancy count and the results of any follow-up checks in the report.
 
 ```text
-lethewake check          --config <路径>
-lethewake describe       --config <路径> [--table <表名>] [--ddl]
-lethewake preview        --config <路径> [--table <表名>] [--limit 20]
-lethewake sync-full      --config <路径> [--table <表名>]
-lethewake sync-inc       --config <路径> [--table <表名>]
-lethewake inspect        --config <路径> [--table <表名>] [--no-heal | --heal]
-lethewake pending        --config <路径> [--table <表名>]
-lethewake confirm-script --config <路径> --table <表名> --operation <操作ID> --mapping <映射指纹> --confirm-applied
-lethewake daemon         --config <路径> [--table <表名>] [--interval-seconds 60] [--inspect-minutes 30]
+lethewake check          --config <path>
+lethewake describe       --config <path> [--table <table-name>] [--ddl]
+lethewake preview        --config <path> [--table <table-name>] [--limit 20]
+lethewake sync-full      --config <path> [--table <table-name>]
+lethewake sync-inc       --config <path> [--table <table-name>]
+lethewake inspect        --config <path> [--table <table-name>] [--no-heal | --heal]
+lethewake pending        --config <path> [--table <table-name>]
+lethewake confirm-script --config <path> --table <table-name> --operation <operation-id> --mapping <mapping-hash> --confirm-applied
+lethewake daemon         --config <path> [--table <table-name>] [--interval-seconds 60] [--inspect-minutes 30]
 
-lethewake-watchdog check        --config <路径>
-lethewake-watchdog daemon       --config <路径> [--interval-seconds 60]
-lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--reason <原因>] [--log-tail-lines 30]
+lethewake-watchdog check        --config <path>
+lethewake-watchdog daemon       --config <path> [--interval-seconds 60]
+lethewake-watchdog notify-crash --config <path> [--unit lethewake.service] [--reason <reason>] [--log-tail-lines 30]
 ```
 
 ### Web API
 
-| 用途 | 接口 |
-| --- | --- |
-| 总览与配置 | `GET /api/overview`、`GET /api/config/sanitized` |
-| 连通性、监控与告警 | `POST /api/check`、`POST /api/watchdog/check`、`POST /api/alerts/test` |
-| 管道管理 | `GET /api/tables`、`POST /api/tables`、`PUT /api/tables/{name}`、`DELETE /api/tables/{name}` |
-| 结构与样本 | `GET /api/tables/{name}/describe`、`GET /api/tables/{name}/preview` |
-| 后台任务 | `POST /api/tasks/run`、`GET /api/tasks`、`POST /api/tasks/{taskId}/cancel` |
-| 人工确认 | `POST /api/tables/{name}/pending/{id}/confirm-script`，请求体为 `{"mappingHash":"<当前映射指纹>","confirmedApplied":true}` |
-| 同步和巡检历史 | `GET /api/history/sync?onlyFailed=true`、`GET /api/history/inspect?onlyMismatch=true`，均支持 `table` 和 `limit` |
-| 日志 | `GET /api/logs`，支持 `source`、`level`、`search` 和 `lines` |
-| 宽表管理 | `GET /api/wide-tables`、`POST /api/wide-tables`、`PUT /api/wide-tables/{name}`、`DELETE /api/wide-tables/{name}` |
-| 宽表定义与预览 | `GET /api/wide-tables/{name}/ddl`、`GET /api/wide-tables/{name}/preview` |
-| 部署与执行 | `POST /api/wide-tables/{name}/deploy`、`POST /api/wide-tables/{name}/run` |
-| 宽表状态与历史 | `GET /api/wide-tables/doris-status`、`GET /api/history/wide-tables?name={name}` |
+The table below covers the shared endpoints and configuration changes for the V1 sample. For V2 configurations, manage connections, pipelines, and wide tables at `/api/v2/connections`, `/api/v2/pipelines`, and `/api/v2/wide-tables`. To edit a resource, get the current versions from `GET /api/plugins` and send `If-Match: "<configVersion>"` and `X-Catalog-Version: <catalogVersion>` with your request.
 
-向 `POST /api/tasks/run` 提交单表只读巡检的请求体如下。返回 `202` 表示任务已受理，完成情况通过 `GET /api/tasks` 查询。
+When using the original table or task endpoints with external providers or transforms, include `X-LetheWake-Format: 2`. The Web console sends this header automatically. See the [V2 API reference](docs/plugins/OPERATIONS.md#web-api) for details.
+
+| Purpose | Endpoints |
+| --- | --- |
+| Overview and configuration | `GET /api/overview`, `GET /api/config/sanitized` |
+| Connectivity, monitoring, and alerts | `POST /api/check`, `POST /api/watchdog/check`, `POST /api/alerts/test` |
+| Pipelines (V1 edits) | `GET /api/tables`, `POST /api/tables`, `PUT /api/tables/{name}`, `DELETE /api/tables/{name}` |
+| Schema and sample data | `GET /api/tables/{name}/describe`, `GET /api/tables/{name}/preview` |
+| Background tasks | `POST /api/tasks/run`, `GET /api/tasks`, `POST /api/tasks/{taskId}/cancel` |
+| Manual confirmation | `POST /api/tables/{name}/pending/{id}/confirm-script` with request body `{"mappingHash":"<current-mapping-hash>","confirmedApplied":true}` |
+| Sync and partition check history | `GET /api/history/sync?onlyFailed=true`, `GET /api/history/inspect?onlyMismatch=true`. Both accept `table` and `limit`. |
+| Logs | `GET /api/logs` accepts `source`, `level`, `search`, and `lines`. |
+| Wide tables (V1 edits) | `GET /api/wide-tables`, `POST /api/wide-tables`, `PUT /api/wide-tables/{name}`, `DELETE /api/wide-tables/{name}` |
+| Wide table definitions and previews | `GET /api/wide-tables/{name}/ddl`, `GET /api/wide-tables/{name}/preview` |
+| Deployment and execution | `POST /api/wide-tables/{name}/deploy`, `POST /api/wide-tables/{name}/run` |
+| Wide table status and history | `GET /api/wide-tables/doris-status`, `GET /api/history/wide-tables?name={name}` |
+
+To run a read-only partition check on one table, send the following request body to `POST /api/tasks/run`. A `202` response means the server accepted the task. Use `GET /api/tasks` to check whether it completed.
 
 ```json
 {
@@ -511,42 +523,42 @@ lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--
 </details>
 
 <details>
-<summary>按错误码排查同步与恢复问题</summary>
+<summary>Troubleshooting sync and recovery by error code</summary>
 
-先执行 `lethewake pending --config <配置路径>` 查看未导入的旧进度、当前映射、未结批次和待办。保留原始标签与状态库，按失败阶段排查。
+First, run `lethewake pending --config <config-path>` to review any unimported legacy progress, the current mapping, unfinished batches, and pending work. Preserve the original labels and state database while you investigate the stage that failed.
 
-| 现象或错误码 | 下一步 |
+| Symptom or error code | Next step |
 | --- | --- |
-| `initialization_required` | 核对当前源和目标。新表先初始化，旧表先查[迁移条件](deploy/UPGRADE.md)。 |
-| `load_pending`、`load_count_unverified` | 按原标签核对状态和行数。要从 Doris 历史补查行数，需事先开启 BE 记录、确认 FE 采集和权限，并设置 `Doris.ReadStreamLoadHistory=true`。历史可能延迟到达。 |
-| `mapping_has_unfinished_work` | 恢复原配置核实批次和待办，结清后再变更映射。 |
-| `manual_review_required` | 逐条核实下游脚本是否完整应用。仅在确认后执行 `confirm-script`，该操作只登记结果。 |
-| `target_busy`、`budget_busy` | 查看同一状态目录内的任务，等待占用者完成。锁文件会保留，不能根据文件存在与否判断进程是否仍在运行。 |
-| `source_schema_changed` | 用 `describe` 对照列、精度、标度和目标 DDL。修改 `ExpectedSchemaFingerprint` 无法覆盖已有进度中的结构校验。 |
-| `mlog_sequence_gap` | 等待未提交事务完成后复查。永久缺口需先对账，确认可回放范围后重建受影响数据。 |
-| 有心跳但任务长期不动 | 查看活动表、阶段和最后进展时间。`HeartbeatIntervalSeconds` 默认 10 秒，心跳过期阈值 300 秒，任务无进展阈值 600 秒。 |
-| 日期偏移或增量漏数 | 对照源库业务时间、主机时区、时间列精度和回溯窗口。特别检查 Oracle `DATE` 的时间含义。 |
+| `initialization_required` | Verify the current source and destination. Initialize new tables first. For existing tables, review the [migration requirements](deploy/UPGRADE.md) first. |
+| `load_pending`, `load_count_unverified` | Check the status and row count using the original label. To retrieve row counts from Doris history, enable BE recording in advance, confirm FE collection and permissions, and set `Doris.ReadStreamLoadHistory=true`. History records may take time to appear. |
+| `mapping_has_unfinished_work` | Restore the original configuration, review the batches and pending work, and finish them before changing the mapping. |
+| `manual_review_required` | Check each downstream script to verify that it ran in full. Run `confirm-script` only after verification. The command only records the result. |
+| `target_busy`, `budget_busy` | Check for tasks sharing the state directory and wait for the current holder to finish. Lock files persist, so their presence alone cannot tell you whether a process is still running. |
+| `source_schema_changed` | Use `describe` to compare columns, precision, scale, and destination DDL. Changing `ExpectedSchemaFingerprint` cannot override schema checks against saved progress. |
+| `mlog_sequence_gap` | Wait for open transactions to finish, then check again. For a permanent gap, reconcile the data first, verify the range you can replay, and rebuild the affected data. |
+| Heartbeat is active but the task has stalled | Check the active table, current stage, and time of last progress. The defaults are 10 seconds for `HeartbeatIntervalSeconds`, 300 seconds for a stale heartbeat, and 600 seconds for a task with no progress. |
+| Dates are shifted or incremental syncs miss rows | Compare the source database's business time, host time zone, timestamp precision, and lookback window. Pay particular attention to how the source interprets Oracle `DATE` values. |
 
-> 回退 SQLite 只能恢复本地进度。远端已写入的行、已替换的分区和已清理的日志需要单独核对。按[回退步骤](deploy/UPGRADE.md)确认可恢复位置后再重启。
+> Rolling back SQLite restores only local progress. Separately verify any rows already written to the destination, partitions already replaced, and logs already purged. Follow the [rollback steps](deploy/UPGRADE.md) to confirm the recovery point before restarting.
 
 </details>
 
 <details>
-<summary>性能参考与测试条件</summary>
+<summary>Performance results and test conditions</summary>
 
-时间增量、Oracle 日志增量、按日巡检和分区修复已经在本机隔离的 MySQL 8.4、Oracle Free 和 Doris 4.1.3 环境中使用测试数据验证。下面的吞吐量只测量 MySQL 到 Doris 这条路径。
+Local runs with test data in isolated MySQL 8.4, Oracle Free, and Doris 4.1.3 environments verified timestamp-based incremental syncs, Oracle log-based incremental syncs, daily partition checks, and partition rebuilds. The throughput figures below cover only the MySQL-to-Doris path.
 
-2026-12-13 在同机隔离的 MySQL 8.4 与 Doris 4.1.3 单副本环境测试。全量数据为 1,000 万行、3 列，4 路读取、2 路写入，每批最多 5 万行或 8 MiB，Zstd 压缩，直连 BE。计时覆盖引擎同步，不含造数和结果核验。
+On 2026-12-13, the benchmark ran on a single host with isolated MySQL 8.4 and Doris 4.1.3 instances and one Doris replica. The full sync transferred 10 million rows with 3 columns using 4 readers and 2 writers. Each batch held up to 50,000 rows or 8 MiB. Writes used Zstd compression and connected directly to the BE. Timings cover the sync engine only and exclude data generation and result verification.
 
-| 场景 | 耗时 | 吞吐量 | 单批 PUT P95 | 峰值工作集 |
+| Scenario | Elapsed time | Throughput | P95 PUT latency per batch | Peak working set |
 | --- | ---: | ---: | ---: | ---: |
-| 常规全量，两次测量 | 12.24–12.95 秒 | 77.2–81.7 万行/秒 | 139–159 毫秒 | 113.8–114.5 MiB |
-| 写端每批额外延迟 100 毫秒 | 20.90 秒 | 47.9 万行/秒 | 218 毫秒 | 112.5 MiB |
+| Standard full sync, two runs | 12.24–12.95 s | 772,000–817,000 rows/s | 139–159 ms | 113.8–114.5 MiB |
+| Additional 100 ms delay per batch on the write side | 20.90 s | 479,000 rows/s | 218 ms | 112.5 MiB |
 
-双表并发测试每表初始化 10 万行，随后每轮每表更新 5,000 行。600 轮约 9 分钟，轮末未结批次和待办均为 0，两张表最终逐行哈希一致。生产容量需要用实际行宽、网络、并发和副本数重新测量。
+A concurrent test initialized two tables with 100,000 rows each, then updated 5,000 rows per table in each round. The 600 rounds took about 9 minutes and finished with 0 unfinished batches and 0 pending items. The final source and destination hashes matched row by row for both tables. For production capacity planning, repeat the measurements with your actual row widths, network, concurrency, and replica count.
 
 </details>
 
-## 许可证
+## License
 
-LetheWake 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。第三方依赖和独立发布的插件遵循各自的许可证。
+LetheWake is licensed under the [Apache License 2.0](LICENSE) (`Apache-2.0`). Third-party dependencies and independently distributed plugins are subject to their own licenses.
