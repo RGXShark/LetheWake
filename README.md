@@ -546,3 +546,7 @@ lethewake-watchdog notify-crash --config <路径> [--unit lethewake.service] [--
 双表并发测试每表初始化 10 万行，随后每轮每表更新 5,000 行。600 轮约 9 分钟，轮末未结批次和待办均为 0，两张表最终逐行哈希一致。生产容量需要用实际行宽、网络、并发和副本数重新测量。
 
 </details>
+
+## 许可证
+
+LetheWake 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。第三方依赖和独立发布的插件遵循各自的许可证。
