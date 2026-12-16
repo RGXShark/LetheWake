@@ -1,3 +1,16 @@
+.workspace-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px var(--pad);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.workspace-bar strong { font-weight: 550; }
+#workspace [aria-busy='true'] { cursor: progress; }
+#drawer-body .mono { overflow-wrap: anywhere; }
 /* Setup, run feedback and contextual help share the console's column edges. */
 .setup {
   padding-block: clamp(28px, 7vw, 90px);

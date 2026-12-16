@@ -410,10 +410,14 @@ public sealed class SyncEngineServiceTests
             DateOnly toDay,
             CancellationToken ct)
         {
-            IReadOnlyList<PartitionFingerprint> fps =
-            [
-                ReplacedPartitions.Any(x => x.Day == toDay) ? new PartitionFingerprint(toDay, 100, 1000m) : new PartitionFingerprint(toDay, 99, 990m)
-            ];
+            IReadOnlyList<PartitionFingerprint> fps;
+            lock (ReplacedPartitions)
+            {
+                fps =
+                [
+                    ReplacedPartitions.Any(x => x.Day == toDay) ? new PartitionFingerprint(toDay, 100, 1000m) : new PartitionFingerprint(toDay, 99, 990m)
+                ];
+            }
             return Task.FromResult(fps);
         }
 
@@ -421,8 +425,13 @@ public sealed class SyncEngineServiceTests
             DorisSinkConfig sink, TableSyncConfig table, DateOnly day, string name, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<PartitionFingerprint>>([new(day, 100, 1000m)]);
 
-        public virtual Task<bool?> TemporaryPartitionExistsAsync(DorisSinkConfig sink, TableSyncConfig table, string name, CancellationToken ct) =>
-            Task.FromResult<bool?>(!ReplacedPartitions.Any(x => x.TempPartition == name));
+        public virtual Task<bool?> TemporaryPartitionExistsAsync(DorisSinkConfig sink, TableSyncConfig table, string name, CancellationToken ct)
+        {
+            lock (ReplacedPartitions)
+            {
+                return Task.FromResult<bool?>(!ReplacedPartitions.Any(x => x.TempPartition == name));
+            }
+        }
 
         public Task<string> CreateTemporaryPartitionAsync(
             DorisSinkConfig sink,
@@ -440,7 +449,10 @@ public sealed class SyncEngineServiceTests
             string temporaryPartitionName,
             CancellationToken ct)
         {
-            ReplacedPartitions.Add((partitionDay, temporaryPartitionName));
+            lock (ReplacedPartitions)
+            {
+                ReplacedPartitions.Add((partitionDay, temporaryPartitionName));
+            }
             return Task.CompletedTask;
         }
 
@@ -455,7 +467,10 @@ public sealed class SyncEngineServiceTests
             IReadOnlyList<string> materializedViews,
             CancellationToken ct)
         {
-            RefreshedMvs.AddRange(materializedViews);
+            lock (RefreshedMvs)
+            {
+                RefreshedMvs.AddRange(materializedViews);
+            }
             return Task.CompletedTask;
         }
 

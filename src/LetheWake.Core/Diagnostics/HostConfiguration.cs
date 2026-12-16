@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using LetheWake.Contracts.Plugins.V1;
 using LetheWake.Core.Plugins;
@@ -18,6 +19,11 @@ public sealed class HostConfiguration
         Config = config;
         var canonical = config.DocumentV2 is null ? JsonSerializer.SerializeToUtf8Bytes(config)
             : JsonSerializer.SerializeToUtf8Bytes(config.DocumentV2);
+        if (config.DocumentV2 is null && ConfigDocument.CanonicalUnknownV1(config) is { } unknownV1)
+        {
+            canonical = [.. canonical, .. Encoding.UTF8.GetBytes(unknownV1)];
+        }
+
         Version = Convert.ToHexStringLower(SHA256.HashData(canonical))[..16];
     }
 

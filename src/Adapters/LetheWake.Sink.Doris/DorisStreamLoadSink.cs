@@ -11,8 +11,23 @@ using MySqlConnector;
 
 namespace LetheWake.Sink.Doris;
 
-public sealed class DorisStreamLoadSink : IDorisSink, INamedPartitionSink, IDisposable
+public sealed class DorisStreamLoadSink : IDorisSink, INamedPartitionSink, IDisposable, ITableCatalog<DorisSinkConfig>, IDestinationTableCreator
 {
+    public Task CreateMissingTableAsync(DorisSinkConfig config, SqlStatement generatedDefinition, CancellationToken ct) =>
+        ExecuteDorisNonQueryAsync(config, generatedDefinition, ct);
+
+    public async Task<IReadOnlyList<string>> ListTablesAsync(DorisSinkConfig config, string? schema, CancellationToken ct)
+    {
+        await using var connection = new MySqlConnection(BuildMySqlConnectionString(config));
+        await connection.OpenAsync(ct);
+        await using var command = CreateCommand(connection, DorisLoadSqlWriter.ListTables(), config.HttpTimeoutSeconds);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var tables = new List<string>();
+        while (tables.Count < 500 && await reader.ReadAsync(ct))
+            tables.Add(reader.GetString(0));
+        return tables;
+    }
+
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private int _endpointCursor;

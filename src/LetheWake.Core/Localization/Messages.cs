@@ -333,6 +333,8 @@ public static partial class Messages
         AddHostMessages(catalog, zh);
         AddPluginWebMessages(catalog, zh);
         AddConnectionsUxMessages(catalog, zh);
+        AddDatabaseEditorMessages(catalog, zh);
+        AddWorkspaceMessages(catalog, zh);
         AddEditorUxMessages(catalog, zh);
         AddFlowMessages(catalog, zh);
         AddPluginCommands(catalog, zh);

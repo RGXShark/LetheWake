@@ -368,6 +368,7 @@ export function openLogs() {
 }
 
 function modeLabel(mode) {
+  if (mode?.startsWith('ENV:LETHEWAKE_LOCAL_')) return t('web.database.local');
   if (mode === 'Inline (masked)') return t('web.ops.masked');
   if (mode === 'Empty' || mode === 'Not configured' || !mode) return t('web.ops.notSet');
   return mode;
@@ -417,7 +418,7 @@ function configBody(c) {
     .map((s) =>
       configSection('database', `${s.name} · ${s.kind}`, [
         [t('web.ops.auth'), modeLabel(s.authMode)],
-        [t('web.ops.connection'), s.connectionSummary],
+        [t('web.ops.connection'), s.connectionSummary?.startsWith('$LETHEWAKE_LOCAL_') ? s.kind : s.connectionSummary],
         [t('web.ops.queryTimeout'), seconds(s.commandTimeoutSeconds)],
       ])
     )
@@ -449,7 +450,9 @@ function configBody(c) {
     [t('web.ops.repeat'), seconds(w.repeatAlertIntervalSeconds)],
     [t('web.ops.recovery'), enabled(w.notifyOnRecovery)],
   ]);
-  return versions + pluginConfig() + (v2() ? '' : sources + doris) + limits + inspection + alerts;
+  const databases = state.messages['web.database.title'] && !state.overview?.workspace?.demo
+    ? `<button class="btn" data-panel="databases">${icon('database')}${esc(t('web.database.title'))}</button>` : '';
+  return databases + versions + pluginConfig() + (v2() ? '' : sources + doris) + limits + inspection + alerts;
 }
 
 export function openConfig() {

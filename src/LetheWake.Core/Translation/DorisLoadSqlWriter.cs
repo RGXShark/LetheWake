@@ -5,6 +5,7 @@ namespace LetheWake.Core.Translation;
 public static class DorisLoadSqlWriter
 {
     public static SqlStatement WriteProbe() => new("SELECT 1", []);
+    public static SqlStatement ListTables() => new("SHOW TABLES", []);
 
     public static SqlStatement WriteLoadHistory(string database, string label) =>
         new($"SHOW STREAM LOAD FROM {NameGuard.QuoteBacktick(database, "database")} WHERE LABEL = @label",

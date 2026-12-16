@@ -56,7 +56,7 @@ public sealed class WebTaskManager : IDisposable
             }
             catch (Exception ex)
             {
-                tracked.MarkFailed(ex.Message);
+                tracked.MarkFailed(ConfigDocumentStore.MaskConnectionString(ex.Message));
             }
             finally
             {

@@ -47,6 +47,7 @@ public sealed class DaemonProgress : IProgressSink
 
             _heartbeat = _heartbeat with
             {
+                CredentialsReady = Security.CredentialResolver.Ready(active.Config),
                 ConfigVersion = active.Version,
                 CatalogVersion = configuration.Registry?.CatalogVersion,
                 RequestedConfigVersion = configuration.RequestedVersion,

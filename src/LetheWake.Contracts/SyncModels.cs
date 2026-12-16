@@ -142,6 +142,8 @@ public sealed record LetheWakeConfig
     [JsonIgnore]
     public JsonObject? DocumentV2 { get; init; }
     [JsonIgnore]
+    public JsonObject? DocumentV1 { get; init; }
+    [JsonIgnore]
     public Dictionary<string, PluginConnection> Connections { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public ResourceLimits Limits { get; init; } = new();
     public string ProjectName { get; init; } = "lethewake";
@@ -166,6 +168,7 @@ public sealed record LetheWakeConfig
 
 public sealed record SourceConnectionConfig
 {
+    [JsonIgnore] public string? CredentialOwner { get; init; }
     public string? InstanceId { get; init; }
     public SourceKind Kind { get; init; } = SourceKind.Oracle;
     public string ConnectionString { get; init; } = string.Empty;
@@ -179,6 +182,7 @@ public sealed record SourceConnectionConfig
 
 public sealed record DorisSinkConfig
 {
+    [JsonIgnore] public string? CredentialOwner { get; init; }
     public string? ClusterId { get; init; }
     public bool ReadStreamLoadHistory { get; init; }
     public string FeHttpEndpoints { get; init; } = "http://127.0.0.1:8030";
@@ -463,6 +467,7 @@ public sealed record DaemonHeartbeat(
     string? RequestedConfigVersion = null)
 {
     public string? CatalogVersion { get; init; }
+    public bool? CredentialsReady { get; init; }
 }
 
 /// <summary>

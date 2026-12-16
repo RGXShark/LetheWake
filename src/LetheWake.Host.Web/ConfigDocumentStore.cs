@@ -18,6 +18,8 @@ public sealed partial class ConfigDocumentStore
     private readonly string? _configFilePath;
     private HostConfiguration _current;
     private IStateStore? _state;
+    internal WorkspaceHost? Workspace { get; set; }
+    internal WebTaskManager? Tasks { get; set; }
 
     internal void BindState(IStateStore state) => _state = state;
 
@@ -139,7 +141,7 @@ public sealed partial class ConfigDocumentStore
             }
 
             return (current with { Tables = tables, WideTables = linked }, saved);
-        }, ct);
+        }, ct, renamedTableFrom: originalName, renamedTableTo: incoming.Name);
     }
 
     public Task<bool> DeleteTableAsync(string name, CancellationToken ct) =>
@@ -167,7 +169,7 @@ public sealed partial class ConfigDocumentStore
             }
 
             return (current with { WideTables = wideTables }, incoming);
-        }, ct);
+        }, ct, renamedWideTableFrom: originalName, renamedWideTableTo: incoming.Name);
     }
 
     public Task<bool> DeleteWideTableAsync(string name, CancellationToken ct) =>
@@ -197,11 +199,15 @@ public sealed partial class ConfigDocumentStore
     }
 
     private async Task<T> WriteAsync<T>(Func<LetheWakeConfig, (LetheWakeConfig Next, T Result)> update,
-        CancellationToken ct, string? expectedVersion = null)
+        CancellationToken ct, string? expectedVersion = null,
+        DaemonOperationGuard? heldGuard = null, bool bypassGuard = false,
+        string? renamedTableFrom = null, string? renamedTableTo = null,
+        string? renamedWideTableFrom = null, string? renamedWideTableTo = null)
     {
         // Serialize the entire read/modify/persist/publish sequence. Readers keep seeing the
         // previous snapshot up to the atomic file move, including when an I/O error occurs.
         await _writer.WaitAsync(ct);
+        DaemonOperationGuard? ownGuard = null;
         try
         {
             var current = Snapshot;
@@ -213,10 +219,20 @@ public sealed partial class ConfigDocumentStore
             {
                 throw new InvalidOperationException("config_version_conflict");
             }
+            if (!bypassGuard && heldGuard is null)
+            {
+                ownGuard = DaemonOperationGuard.Acquire(this, Tasks, current.Config);
+            }
+
             var (next, result) = update(current.Config);
             if (ReferenceEquals(current.Config, next))
             {
                 return result;
+            }
+            if (next.DocumentV2 is null)
+            {
+                next = ConfigDocument.MergeV1(current.Config, next,
+                    renamedTableFrom, renamedTableTo, renamedWideTableFrom, renamedWideTableTo);
             }
 
             var candidate = new HostConfiguration(next);
@@ -228,6 +244,7 @@ public sealed partial class ConfigDocumentStore
         }
         finally
         {
+            ownGuard?.Dispose();
             _writer.Release();
         }
     }
@@ -328,11 +345,12 @@ public sealed partial class ConfigDocumentStore
             var disk = await HostConfiguration.ReadAsync(_configFilePath, ct);
             if (disk.Version != current.Version)
             {
-                throw new InvalidOperationException(Messages.Get(Messages.Resolve(null, config.Language), "host.conflict"));
+                throw new InvalidOperationException("config_disk_changed");
             }
         }
 
         var json = config.DocumentV2?.ToJsonString(LetheWakeWebApp.WriteJsonOptions)
+            ?? config.DocumentV1?.ToJsonString(LetheWakeWebApp.WriteJsonOptions)
             ?? JsonSerializer.Serialize(config, LetheWakeWebApp.WriteJsonOptions);
         var tmpPath = $"{_configFilePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
@@ -357,9 +375,13 @@ public sealed partial class ConfigDocumentStore
             return "(empty)";
         }
 
-        return SecretValuePattern().Replace(raw, "$1=******");
+        var masked = EmbeddedCredentialsPattern().Replace(raw, "://$1:******@");
+        return SecretValuePattern().Replace(masked, "$1=******");
     }
 
-    [GeneratedRegex(@"(?i)(Password|Pwd)\s*=\s*[^;]*")]
+    [GeneratedRegex(@"(?i)://([^/\s:@]*):([^/\s@]*)@")]
+    private static partial Regex EmbeddedCredentialsPattern();
+
+    [GeneratedRegex(@"(?i)\b(Password|Pwd|Secret|Token|RefreshToken|AccessToken|ApiKey|Api_Key|ClientSecret)\s*=\s*(?:""(?:[^""\\]|\\.)*""|'(?:[^'\\]|\\.)*'|[^;\r\n]*)")]
     private static partial Regex SecretValuePattern();
 }

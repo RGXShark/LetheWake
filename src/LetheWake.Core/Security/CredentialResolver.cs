@@ -7,11 +7,24 @@ namespace LetheWake.Core.Security;
 /// </summary>
 public static class CredentialResolver
 {
+    public static bool Ready(LetheWakeConfig config)
+    {
+        try
+        {
+            foreach (var source in config.Sources.Values)
+                if (string.IsNullOrWhiteSpace(ResolveConnectionString(source))) return false;
+            if (config.DocumentV2 is null || config.Connections.Values.Any(c => c.ProviderId == "lethewake.doris"))
+                _ = ResolveDorisCredentials(config.Doris);
+            return true;
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+
     public static string ResolveConnectionString(SourceConnectionConfig config)
     {
         if (!string.IsNullOrWhiteSpace(config.ConnectionStringEnv))
         {
-            var envVal = Environment.GetEnvironmentVariable(config.ConnectionStringEnv);
+            var envVal = LocalCredentialStore.Read(config.ConnectionStringEnv, LocalCredentialStore.SourceScope(config));
             if (string.IsNullOrWhiteSpace(envVal))
             {
                 throw new InvalidOperationException(
@@ -27,7 +40,7 @@ public static class CredentialResolver
     public static (string Username, string Password) ResolveDorisCredentials(DorisSinkConfig config)
     {
         var user = ResolveOptionalEnv(config.UsernameEnv, config.Username);
-        var pass = ResolveOptionalEnv(config.PasswordEnv, config.Password);
+        var pass = ResolveOptionalEnv(config.PasswordEnv, config.Password, LocalCredentialStore.Scope(config));
         return (user, pass);
     }
 
@@ -51,14 +64,14 @@ public static class CredentialResolver
         return config.DeadMansSwitchUrl;
     }
 
-    private static string ResolveOptionalEnv(string? envName, string fallback)
+    private static string ResolveOptionalEnv(string? envName, string fallback, string? scope = null)
     {
         if (string.IsNullOrWhiteSpace(envName))
         {
             return fallback;
         }
 
-        var value = Environment.GetEnvironmentVariable(envName);
+        var value = scope is null ? Environment.GetEnvironmentVariable(envName) : LocalCredentialStore.Read(envName, scope);
         if (string.IsNullOrWhiteSpace(value))
         {
             throw new InvalidOperationException(

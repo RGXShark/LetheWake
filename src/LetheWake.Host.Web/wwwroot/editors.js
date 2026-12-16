@@ -1,5 +1,6 @@
 import { t, esc, api, toast, openDrawer, closeDrawer, confirmAction, state, explainFailure, fmtTime } from './ui.js';
 import { icon } from './visuals.js';
+import { databaseError } from './database.js';
 import { available, bindTransforms, connections, headersFor, localized, pluginText, strategies, transformSection, v2 } from './plugins.js';
 
 const text = (key, ...args) => t('web.editor.' + key, ...args);
@@ -87,16 +88,30 @@ function editorFrame(kind, existing, fields) {
   const versioned = v2();
   const base = versioned ? (wide ? '/api/v2/wide-tables' : '/api/v2/pipelines') : wide ? '/api/wide-tables' : '/api/tables';
   const url = existing ? base + '/' + encodeURIComponent(versioned && !wide ? existing.pipelineId : existing.name) : base;
-  const headers = versioned ? headersFor(state.connections) : {};
-  const transforms = versioned && !wide ? bindTransforms(form, existing) : null;
+  const requestHeaders = () => (versioned ? headersFor(state.connections) : {});
+  let transforms = null;
+  let readOnly = false;
   let busy = false;
+
+  function applyReadOnly(message) {
+    readOnly = true;
+    const note = document.createElement('p');
+    note.className = 'editor-note fail';
+    note.setAttribute('role', 'alert');
+    note.innerHTML = icon('alert', 15) + '<span>' + esc(message) + '</span>';
+    form.prepend(note);
+    form.inert = true;
+    for (const control of form.querySelectorAll('input, select, textarea, button')) control.disabled = true;
+    save.disabled = true;
+    save.title = message;
+  }
 
   cancel.onclick = closeDrawer;
   form.oninput = (event) => clearError(event.target);
   form.onchange = (event) => clearError(event.target);
 
   async function persist(payload, deleted) {
-    if (busy) return;
+    if (busy || (readOnly && !deleted)) return;
     busy = true;
     errorBox.hidden = true;
     save.disabled = cancel.disabled = true;
@@ -107,16 +122,17 @@ function editorFrame(kind, existing, fields) {
         if (wide) {
           payload.target = existing?.target || connections('sink').find(c => c.providerId === 'lethewake.doris')?.name;
         } else {
+          if (transforms?.missing?.length) throw new Error(pluginText('restore', transforms.missing[0]));
           payload.source = payload.sourceName;
           payload.target = payload.targetName;
           payload.strategy = payload.incrementalStrategy;
-          payload.transforms = transforms();
+          payload.transforms = transforms?.() || [];
           delete payload.sourceName;
           delete payload.targetName;
           delete payload.incrementalStrategy;
           delete payload.legacyMappingHash;
           const validation = await api('/api/plans/validate', {
-            method: 'POST', headers,
+            method: 'POST', headers: requestHeaders(),
             body: JSON.stringify({ pipelineId: existing?.pipelineId, changes: payload })
           });
           if (validation.mappingChanged && !await confirmAction({
@@ -127,10 +143,10 @@ function editorFrame(kind, existing, fields) {
       await api(
         url,
         deleted
-          ? { method: 'DELETE', headers }
+          ? { method: 'DELETE', headers: requestHeaders() }
           : {
               method: existing ? 'PUT' : 'POST',
-              headers,
+              headers: requestHeaders(),
               body: JSON.stringify(payload),
             }
       );
@@ -157,8 +173,9 @@ function editorFrame(kind, existing, fields) {
       }
     } finally {
       busy = false;
-      form.inert = false;
-      save.disabled = cancel.disabled = false;
+      form.inert = readOnly;
+      save.disabled = readOnly;
+      cancel.disabled = false;
       if (remove) remove.disabled = false;
     }
   }
@@ -176,10 +193,22 @@ function editorFrame(kind, existing, fields) {
   }
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || readOnly) return;
     const payload = readConfig(form, wide, existing);
     if (payload) void persist(payload, false);
   };
+
+  if (versioned && !wide) {
+    let warning = null;
+    try {
+      transforms = bindTransforms(form, existing);
+      if (transforms.missing?.length) warning = transforms.missing.map(id => pluginText('restore', id)).join(' · ');
+    } catch (error) {
+      transforms = Object.assign(() => [], { missing: ['?'] });
+      warning = error.message || pluginText('restore', '?');
+    }
+    if (warning) applyReadOnly(warning);
+  }
   return form;
 }
 
@@ -434,6 +463,52 @@ export function openTableEditor(existing = null, defaults = {}) {
     );
 
   const form = editorFrame('table', existing, body);
+  const probeLabel = state.messages['web.workspace.probe'];
+  const manualLabel = state.messages['web.workspace.manual'] || probeLabel;
+  const sourceTablesLabel = state.messages['web.workspace.sourceTables'];
+  const targetTablesLabel = state.messages['web.workspace.targetTables'];
+  const probeAvailable = Boolean(probeLabel || state.messages['web.database.title'] ||
+    sourceTablesLabel || targetTablesLabel || versioned);
+  if (probeAvailable && !form.inert) {
+    for (const role of ['source', 'target']) {
+      const input = form.elements.namedItem(role + 'Table');
+      const field = form.elements.namedItem(role + 'Name');
+      const list = document.createElement('datalist');
+      list.id = 'choices-' + role;
+      input.setAttribute('list', list.id);
+      const load = document.createElement('button');
+      load.type = 'button';
+      load.className = 'text-link';
+      load.textContent = probeLabel || (role === 'source' ? sourceTablesLabel : targetTablesLabel) ||
+        state.messages['web.database.title'] || text(role === 'source' ? 'sourceTable' : 'targetTable');
+      load.title = manualLabel || load.textContent;
+      input.after(list, load);
+      const schema = form.elements.namedItem('sourceSchema');
+      const refresh = () => {
+        const id = versioned && state.connections?.items?.find(c => c.name === field?.value)?.providerId;
+        load.hidden = versioned && !['lethewake.oracle','lethewake.mysql','lethewake.doris'].includes(id);
+        list.replaceChildren();
+      };
+      field?.addEventListener('change', refresh);
+      if (role === 'source') schema?.addEventListener('input', refresh);
+      refresh();
+      load.onclick = async () => {
+        const name = field?.value || 'Doris', owner = schema?.value || '';
+        const params = new URLSearchParams({name, role: role === 'source' ? 'source' : 'sink', schema: owner});
+        load.disabled = true;
+        try {
+          const names = await api('/api/database-connections/tables?' + params, {headers:{'X-LetheWake-Editor':'1'}});
+          if (!input.isConnected || name !== (field?.value || 'Doris') || owner !== (schema?.value || '')) return;
+          list.replaceChildren(...names.map(value => new Option(value,value)));
+          input.focus();
+          if (names.length) input.showPicker?.();
+          else toast(manualLabel || load.textContent, 'info');
+        } catch (e) {
+          if (e.name !== 'NotAllowedError') toast(databaseError(e.message), 'error');
+        } finally { load.disabled = false; }
+      };
+    }
+  }
   const source = form.elements.namedItem('sourceName');
   const target = form.elements.namedItem('targetName');
   const method = form.elements.namedItem('incrementalStrategy');

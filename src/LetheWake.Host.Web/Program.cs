@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LetheWake.Contracts;
@@ -11,6 +12,7 @@ using LetheWake.Core.Notifications;
 using LetheWake.Core.Planning;
 using LetheWake.Core.Plugins;
 using LetheWake.Core.Recovery;
+using LetheWake.Core.Security;
 using LetheWake.Core.Translation;
 using LetheWake.Core.Transforms;
 #if LETHEWAKE_SINK_DORIS
@@ -80,6 +82,10 @@ public static partial class LetheWakeWebApp
             opts.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
         });
 
+        var configStore = new ConfigDocumentStore(config, configFilePath);
+        var taskManager = new WebTaskManager();
+        builder.Services.AddSingleton(configStore);
+        builder.Services.AddSingleton(taskManager);
         var app = builder.Build();
         app.UseDefaultFiles();
         // Modules use stable URLs. Revalidate their ETags after upgrades so an old
@@ -89,8 +95,6 @@ public static partial class LetheWakeWebApp
             OnPrepareResponse = context => context.Context.Response.Headers.CacheControl = "no-cache"
         });
 
-        var configStore = new ConfigDocumentStore(config, configFilePath);
-        var taskManager = new WebTaskManager();
         app.Lifetime.ApplicationStopping.Register(() => taskManager.Dispose());
 
         MapApi(
@@ -138,7 +142,9 @@ public static partial class LetheWakeWebApp
         bool enableV2Edit = true)
     {
         configStore.BindState(stateStore);
-        MapPlugins(endpoints, configStore, stateStore, registry, enableV2Edit);
+        configStore.Tasks = taskManager;
+        MapDatabaseEditor(endpoints, configStore, stateStore, registry, sourceAdapters, dorisSink, taskManager, enableV2Edit);
+        MapPlugins(endpoints, configStore, stateStore, registry, taskManager, enableV2Edit);
         bool missingBuiltinSink = engine is SyncEngineService && dorisSink is null &&
             !registry.Entries.Any(e => e.Descriptor.Role == "sink" && e.Descriptor.Id == BuiltInIds.Doris);
         var dispatchKey = new object();
@@ -163,7 +169,7 @@ public static partial class LetheWakeWebApp
             {
                 return await next(context);
             }
-            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "mapping_has_unfinished_work" or "durable_state_required")
+            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "external_daemon_running" or "mapping_has_unfinished_work" or "durable_state_required")
             {
                 return Conflict(ex.Message);
             }
@@ -212,6 +218,7 @@ public static partial class LetheWakeWebApp
             return Results.Ok(new
             {
                 projectName = cfg.ProjectName,
+                workspace = configStore.Workspace?.Describe(),
                 configVersion = snapshot.Version,
                 catalogVersion = registry.CatalogVersion,
                 pluginRestartRequired = registry is ICatalogStatus { RestartRequired: true },
@@ -237,6 +244,7 @@ public static partial class LetheWakeWebApp
                     status = wdEval.Status.ToString(),
                     code = wdEval.Code,
                     detail = wdEval.Detail,
+                    credentialsReady = heartbeat?.CredentialsReady,
                     pid = heartbeat?.ProcessId,
                     machineName = heartbeat?.MachineName,
                     state = heartbeat?.State,
@@ -286,7 +294,7 @@ public static partial class LetheWakeWebApp
                 }
                 catch (Exception ex)
                 {
-                    results.Add(new { name, kind = src.Kind.ToString(), role = "Source", ok = false, elapsedMs = sw.ElapsedMilliseconds, message = ex.Message });
+                    results.Add(new { name, kind = src.Kind.ToString(), role = "Source", ok = false, elapsedMs = sw.ElapsedMilliseconds, message = ConnectionFailure(ex) });
                 }
             }
 
@@ -300,7 +308,7 @@ public static partial class LetheWakeWebApp
                 }
                 catch (Exception ex)
                 {
-                    results.Add(new { name = $"Doris ({cfg.Doris.Database})", kind = "Doris", role = "Sink", ok = false, elapsedMs = sw.ElapsedMilliseconds, message = ex.Message });
+                    results.Add(new { name = $"Doris ({cfg.Doris.Database})", kind = "Doris", role = "Sink", ok = false, elapsedMs = sw.ElapsedMilliseconds, message = ConnectionFailure(ex) });
                 }
             }
 
@@ -420,7 +428,7 @@ public static partial class LetheWakeWebApp
             }
             catch (InvalidOperationException ex)
             {
-                return Results.Conflict(new { error = Messages.Format(lang, "host.reviewRejected", ex.Message) });
+                return Results.Conflict(new { error = Messages.Format(lang, "host.reviewRejected", SafeErrorMessage(cfg, ex)) });
             }
             catch (ArgumentException)
             {
@@ -435,9 +443,13 @@ public static partial class LetheWakeWebApp
                 var saved = await configStore.UpsertTableAsync(body, originalName: null, ct);
                 return Results.Ok(saved);
             }
+            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "external_daemon_running")
+            {
+                return Conflict(ex.Message);
+            }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(configStore.Current, ex) });
             }
         });
 
@@ -448,9 +460,13 @@ public static partial class LetheWakeWebApp
                 var saved = await configStore.UpsertTableAsync(body, originalName: name, ct);
                 return Results.Ok(saved);
             }
+            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "external_daemon_running")
+            {
+                return Conflict(ex.Message);
+            }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(configStore.Current, ex) });
             }
         });
 
@@ -485,6 +501,42 @@ public static partial class LetheWakeWebApp
             return Results.Ok(rows);
         });
 
+        static string CreationToken(string version, string ddl) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                version + "\n" + ddl)));
+
+        endpoints.MapPost("/api/tables/{name}/create-target", async (HttpContext http, string name,
+            CreateDestinationRequest request, CancellationToken ct) =>
+        {
+            if (!IsLocalEditor(http) || !enableV2Edit || !configStore.IsWritable ||
+                dorisSink is not IDestinationTableCreator creator) return Results.StatusCode(403);
+            var snapshot = RequestSnapshot(http);
+            var cfg = snapshot.Config;
+            var table = FindTable(cfg, name);
+            if (table is null || PlanCompiler.TargetId(cfg, table) != BuiltInIds.Doris)
+                return Conflict("plugin_capability_unsupported");
+            if (Denied(cfg, table, registry, "ddl") is { } blocked) return blocked;
+            if (!request.Confirmed) return Conflict("confirmation_required");
+            try
+            {
+                var plan = TablePlan.Create(cfg, table);
+                await stateStore.InitializeAsync(ct);
+                await using var guard = await stateStore.TryAcquireTableLockAsync("target", plan.TargetKey, ct);
+                if (guard is null) return Conflict("target_busy");
+                var schema = await engine.DescribeTableAsync(cfg, table, ct);
+                var ddl = cfg.DocumentV2 is null ? DorisSqlWriter.WriteCreateTableDdl(cfg.Doris.Database, table, schema)
+                    : PlanCompiler.Ddl(cfg, table, schema, registry);
+                if (configStore.Snapshot.Version != snapshot.Version ||
+                    CreationToken(snapshot.Version, ddl) != request.Token) return Conflict("config_version_conflict");
+                await creator.CreateMissingTableAsync(cfg.Doris, new SqlStatement(ddl, []), ct);
+                return Results.Ok(new { ok = true });
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                return Conflict(ConnectionFailure(error));
+            }
+        });
+
         endpoints.MapGet("/api/tables/{name}/describe", async (HttpContext http, string name, CancellationToken ct) =>
         {
             var cfg = RequestSnapshot(http).Config;
@@ -499,7 +551,11 @@ public static partial class LetheWakeWebApp
                 if (Denied(cfg, table, registry, "describe") is { } blocked) return blocked;
                 var schema = await engine.DescribeTableAsync(cfg, table, ct);
                 if (cfg.DocumentV2 is null)
-                    return Results.Ok(new { schema, dorisDdl = DorisSqlWriter.WriteCreateTableDdl(cfg.Doris.Database, table, schema) });
+                {
+                    var definition = DorisSqlWriter.WriteCreateTableDdl(cfg.Doris.Database, table, schema);
+                    return Results.Ok(new { schema, dorisDdl = definition, creationToken = enableV2Edit && IsLocalEditor(http)
+                        ? CreationToken(RequestSnapshot(http).Version, definition) : null });
+                }
                 var ddl = Denied(cfg, table, registry, "ddl") is null ? PlanCompiler.Ddl(cfg, table, schema, registry) : null;
                 var projected = schema with
                 {
@@ -512,12 +568,12 @@ public static partial class LetheWakeWebApp
                 var inputColumns = projected.Columns.Select(c => c.Name);
                 var outputColumns = transforms.OutputSchema.Columns.Select(c => c.Name);
                 return PlanCompiler.TargetId(cfg, table) == BuiltInIds.Doris
-                    ? Results.Ok(new { schema, ddl, dorisDdl = ddl, inputColumns, outputColumns })
+                    ? Results.Ok(new { schema, ddl, dorisDdl = ddl, inputColumns, outputColumns, creationToken = ddl != null && enableV2Edit && IsLocalEditor(http) ? CreationToken(RequestSnapshot(http).Version, ddl) : null })
                     : Results.Ok(new { schema, ddl, inputColumns, outputColumns });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                return Results.BadRequest(new { error = cfg.DocumentV2 is null ? ex.Message : SafeCode(ex) });
+                return Results.BadRequest(new { error = cfg.DocumentV2 is null ? SafeErrorMessage(cfg, ex) : SafeCode(ex) });
             }
         });
 
@@ -538,7 +594,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                return Results.BadRequest(new { error = cfg.DocumentV2 is null ? ex.Message : SafeCode(ex) });
+                return Results.BadRequest(new { error = cfg.DocumentV2 is null ? SafeErrorMessage(cfg, ex) : SafeCode(ex) });
             }
         });
 
@@ -627,7 +683,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(cfg, ex) });
             }
         });
 
@@ -884,7 +940,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(cfg, ex) });
             }
         });
 
@@ -945,9 +1001,13 @@ public static partial class LetheWakeWebApp
                 var saved = await configStore.UpsertWideTableAsync(body, originalName: null, ct);
                 return Results.Ok(saved);
             }
+            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "external_daemon_running")
+            {
+                return Conflict(ex.Message);
+            }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(configStore.Current, ex) });
             }
         });
 
@@ -958,9 +1018,13 @@ public static partial class LetheWakeWebApp
                 var saved = await configStore.UpsertWideTableAsync(body, originalName: name, ct);
                 return Results.Ok(saved);
             }
+            catch (InvalidOperationException ex) when (ex.Message is "target_busy" or "external_daemon_running")
+            {
+                return Conflict(ex.Message);
+            }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(configStore.Current, ex) });
             }
         });
 
@@ -989,7 +1053,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(cfg, ex) });
             }
         });
 
@@ -1010,7 +1074,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(cfg, ex) });
             }
         });
 
@@ -1053,7 +1117,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex)
             {
-                return Results.BadRequest(new { error = ex.Message });
+                return Results.BadRequest(new { error = SafeErrorMessage(cfg, ex) });
             }
         });
 
@@ -1081,6 +1145,57 @@ public static partial class LetheWakeWebApp
         return adapters;
     }
 
+    private static string RedactSecret(string text, string? secret) =>
+        string.IsNullOrEmpty(secret) ? text : text.Replace(secret, "******", StringComparison.Ordinal);
+
+    private static string SafeErrorMessage(LetheWakeConfig? cfg, Exception ex)
+    {
+        var message = ex.Message;
+        if (cfg is not null)
+        {
+            foreach (var source in cfg.Sources.Values)
+            {
+                try
+                {
+                    var raw = CredentialResolver.ResolveConnectionString(source);
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        message = message.Replace(raw, "******", StringComparison.Ordinal);
+                        message = RedactSecret(message, SourceConnectionStringParser.Parse(source.Kind, raw).Password);
+                    }
+                    else
+                    {
+                        message = RedactSecret(message,
+                            SourceConnectionStringParser.Parse(source.Kind, source.ConnectionString).Password);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Missing or unreadable credentials cannot contribute a secret to the message.
+                }
+            }
+            try
+            {
+                var (_, password) = CredentialResolver.ResolveDorisCredentials(cfg.Doris);
+                message = RedactSecret(message, password);
+            }
+            catch (Exception)
+            {
+            }
+            message = RedactSecret(message, cfg.Doris.Password);
+            try
+            {
+                var webhook = CredentialResolver.ResolveWebhookUrl(cfg.Alerts);
+                if (!string.IsNullOrEmpty(webhook))
+                    message = message.Replace(webhook, "******", StringComparison.Ordinal);
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return ConfigDocumentStore.MaskConnectionString(message);
+    }
+
     private static TablePlan? TryPlan(LetheWakeConfig config, TableSyncConfig table)
     {
         try
@@ -1105,6 +1220,7 @@ public static partial class LetheWakeWebApp
     {
         public string? Language { get; init; }
     }
+    public sealed record CreateDestinationRequest(bool Confirmed, string Token);
     public sealed record ConfirmScriptRequest(string MappingHash, bool ConfirmedApplied);
 }
 
@@ -1112,14 +1228,52 @@ internal static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-        var configPath = GetOption(args, "--config") ?? "configs/lethewake.sample.json";
+        var desktop = new WorkspaceHost(GetOption(args, "--workspace"), GetOption(args, "--config"),
+            GetOption(args, "--plugins"), GetOption(args, "--cli"));
+        var launch = args.Contains("--open-browser", StringComparer.OrdinalIgnoreCase);
+        args = args.Where(x => !x.Equals("--open-browser", StringComparison.OrdinalIgnoreCase)).ToArray();
+        do
+        {
+            var result = await RunProjectAsync(args, desktop, launch);
+            launch = false;
+            if (result != 0) return result;
+        } while (desktop.Advance());
+        return 0;
+    }
+
+    private static async Task<int> RunProjectAsync(string[] args, WorkspaceHost desktop, bool launch)
+    {
+        var configPath = desktop.PathName;
+        var cliLang = Messages.Resolve(GetOption(args, "--lang"));
         if (!File.Exists(configPath))
         {
-            Console.Error.WriteLine($"[LetheWake.Web] Config file not found: {Path.GetFullPath(configPath)}");
+            Console.Error.WriteLine(Messages.Format(cliLang, "cli.config_not_found", Path.GetFullPath(configPath)));
             return 2;
         }
 
-        var config = (await HostConfiguration.ReadAsync(configPath, CancellationToken.None)).Config;
+        HostConfiguration hostConfiguration;
+        try
+        {
+            hostConfiguration = await HostConfiguration.ReadAsync(configPath, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Console.Error.WriteLine(Messages.Format(cliLang, "host.invalid",
+                Messages.ExplainFailure(cliLang, ConfigDocumentStore.MaskConnectionString(ex.Message))));
+            return 2;
+        }
+        var config = hostConfiguration.Config;
+        var lang = Messages.Resolve(GetOption(args, "--lang"), config.Language);
+        try
+        {
+            hostConfiguration.Validate();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Console.Error.WriteLine(Messages.Format(lang, "host.invalid",
+                Messages.ExplainFailure(lang, ConfigDocumentStore.MaskConnectionString(ex.Message))));
+            return 2;
+        }
 
         var adapters = LetheWakeWebApp.BuildCompiledAdapters(out var compiledNames);
 #if LETHEWAKE_SINK_DORIS
@@ -1134,7 +1288,7 @@ internal static class Program
 #endif
         using var notifier = new WebhookAlertNotifier();
         var fileLogger = new RollingFileLogger(config.Logging, baseFileName: "lethewake-web");
-        using var external = LetheWake.PluginHost.PluginCatalog.Load(GetOption(args, "--plugins"));
+        using var external = LetheWake.PluginHost.PluginCatalog.Load(desktop.PluginPath);
         using var registry = ConnectorRegistry.Create(adapters, dorisSink, external);
         var engine = new SyncEngineService(registry, stateStore, notifier, fileLogger);
 
@@ -1150,8 +1304,34 @@ internal static class Program
             notifier,
             configPath,
             fileLogger);
-        await app.RunAsync();
-        return 0;
+        desktop.Attach(app, registry, stateStore, args.Contains("--disable-v2-edit", StringComparer.OrdinalIgnoreCase));
+        if (desktop.Managed)
+        {
+            app.Urls.Clear();
+            app.Urls.Add(desktop.Address);
+            app.Lifetime.ApplicationStarted.Register(() => desktop.Started(app, launch));
+        }
+        try
+        {
+            await app.RunAsync();
+            return 0;
+        }
+        catch (Exception ex) when (IsListenFailure(ex))
+        {
+            Console.Error.WriteLine(Messages.Get(lang, "web.workspace.port_in_use"));
+            return 2;
+        }
+    }
+
+    private static bool IsListenFailure(Exception error)
+    {
+        for (Exception? current = error; current is not null; current = current.InnerException)
+        {
+            if (current is IOException or SocketException ||
+                current.GetType().Name == "AddressInUseException")
+                return true;
+        }
+        return false;
     }
 
     private static string? GetOption(string[] args, string name)

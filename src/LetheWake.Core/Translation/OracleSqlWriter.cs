@@ -10,6 +10,11 @@ public static class OracleSqlWriter
 {
     public static SqlStatement WriteProbe() => new("SELECT 1 FROM DUAL", []);
 
+    public static SqlStatement ListTables(string? schema) => string.IsNullOrWhiteSpace(schema)
+        ? new("SELECT table_name FROM user_tables ORDER BY table_name FETCH FIRST 500 ROWS ONLY", [])
+        : new("SELECT table_name FROM all_tables WHERE owner = UPPER(:owner) ORDER BY table_name FETCH FIRST 500 ROWS ONLY",
+            [new SqlParam("owner", NameGuard.ValidateIdentifier(schema, "owner"))]);
+
     public static SqlStatement WriteSourceTimeQuery() => new("SELECT SYSDATE FROM DUAL", []);
 
     public static SqlStatement WriteSelect(TableSyncConfig table, SplitSpec split)

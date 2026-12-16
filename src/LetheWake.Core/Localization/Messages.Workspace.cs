@@ -1,0 +1,88 @@
+namespace LetheWake.Core.Localization;
+
+public static partial class Messages
+{
+    private static void AddWorkspaceMessages(Dictionary<string, string> catalog, bool zh)
+    {
+        void Add(string key, string cn, string en) => catalog.Add("web.workspace." + key, zh ? cn : en);
+        Add("createTarget", "创建缺失的目标表", "Create missing table");
+        Add("createNote", "请先核对页面显示的建表语句。确认在 {0} 执行？已有表不会被替换或校验，操作不会同步数据。", "Review the displayed DDL. Run it for {0}? Existing tables will be left unchanged and unchecked. This will not start a sync.");
+        Add("created", "建表请求成功，请核对目标结构。", "DDL succeeded. Check the destination schema.");
+        Add("projects", "项目", "Projects");
+        Add("welcome", "从哪里开始？", "Where would you like to start?");
+        Add("demo", "体验示例", "Try the demo");
+        Add("demoHelp", "用五笔本地订单练习全量和增量，无需连接数据库。", "Practice full and incremental syncs with five local orders. No database needed.");
+        Add("create", "创建项目", "Create project");
+        Add("projectName", "项目名称", "Project name");
+        Add("existing", "打开已有项目", "Open an existing project");
+        Add("open", "打开", "Open");
+        Add("working", "切换项目中，请稍候…", "Opening project…");
+        Add("offline", "离线示例", "Offline demo");
+        Add("preview", "预览订单", "Preview orders");
+        Add("full", "先预览五笔订单，再确认首次全量。", "Preview five orders, then confirm the initial full sync.");
+        Add("append", "追加两笔订单", "Append two orders");
+        Add("inc", "执行增量，账本应从 5 笔变为 7 笔。", "Run an incremental sync to take the ledger from 5 to 7 orders.");
+        Add("again", "可以再次运行增量，确认没有重复写入。", "Run another incremental sync to check that no orders are duplicated.");
+        Add("reset", "重置示例", "Reset demo");
+        Add("resetHelp", "将创建独立的五笔订单示例，保留原演示目录。", "Start a fresh five-order demo. The previous demo directory is preserved.");
+        Add("count", "账本 {0} 笔", "Ledger · {0} orders");
+        Add("migrate", "预览 V2 迁移", "Preview V2 migration");
+        Add("migrateHelp", "核对工作目录、状态库和管道映射。请先停用原定时任务并备份配置和状态库。生成副本不会切换运行中的项目。", "Review paths, state and mappings. Stop the old schedule and back up the configuration and state store first. Creating a copy leaves the active project unchanged.");
+        Add("write", "生成 V2 副本", "Create V2 copy");
+        Add("copied", "副本已生成。停用旧进程后，在启动器中打开新配置。", "Copy created. Stop the old process before opening the new configuration in the launcher.");
+        Add("progress", "{0} 条进度 · {1} 个未结批次 · {2} 项待办", "Checkpoints {0} · Open batches {1} · Pending {2}");
+        Add("migration_blocked", "请核对映射、待办和输出文件。已有副本不会被覆盖。", "Check the mapping, pending work, and output file. Existing copies are never overwritten.");
+        Add("schedule", "定时同步", "Schedule");
+        Add("stop", "停止定时同步", "Stop schedule");
+        Add("interval", "增量间隔（秒，至少 5）", "Sync interval (seconds, minimum 5)");
+        Add("inspect", "巡检间隔（分钟）", "Check interval (minutes)");
+        Add("scheduleNote", "启动后立即执行一次增量。按项目配置进行巡检和自动修复。仅在 Web 进程运行期间生效，不会注册系统服务。", "Starts an incremental sync immediately. Checks and automatic repairs follow project settings. Runs only while the Web process stays open. No service is installed.");
+        Add("start", "启动定时同步", "Start schedule");
+        Add("running", "正在调度 {0} · 每 {1} 秒", "Scheduling {0} · Every {1} s");
+        Add("daemon_failed", "定时进程退出，请检查运行日志和已有服务。", "Scheduler exited. Check logs and existing services.");
+        Add("workspace_failed", "未完成操作。请检查权限、配置与正在执行的任务。", "Operation failed. Check permissions, configuration and active jobs.");
+        Add("project_exists", "项目名已存在，请打开原项目或改名。", "That project exists. Open it or choose another name.");
+        Add("invalid_project", "请使用文字、数字、短横线或下划线命名项目。", "Use letters, digits, hyphens or underscores for the project name.");
+        Add("demo_unavailable", "演示组件未安装，请使用完整发行包。", "Demo components are missing. Use the complete distribution.");
+        Add("migration_env_required", "旧配置包含内联凭据，请先改用凭据引用。", "Replace inline credentials with references first.");
+        Add("waiting", "正在启动或停止定时任务…", "Starting or stopping the schedule…");
+        Add("remove", "移除连接", "Remove connection");
+        Add("affected", "关联管道", "Linked pipelines");
+        Add("filter", "按名称查找", "Search by name");
+        Add("all", "全部", "All");
+        Add("elapsed", "上次测试 {0} · {1} ms", "Last test {0} · {1} ms");
+        Add("advanced", "高级设置", "Advanced settings");
+        Add("timeout", "查询超时（秒）", "Query timeout (seconds)");
+        Add("fetch", "读取缓存（字节）", "Fetch size (bytes)");
+        Add("tls", "TLS 模式", "TLS mode");
+        Add("charset", "字符集", "Character set");
+        Add("be", "BE HTTP 地址", "BE HTTP URLs");
+        Add("direct", "直连 BE", "Direct to BE");
+        Add("history", "读取 Stream Load 历史", "Read Stream Load history");
+        Add("compression", "压缩", "Compression");
+        Add("auth", "登录失败，请核对账户、密码和数据库。", "Sign-in failed. Check the account, password and database.");
+        Add("denied", "数据库权限不足，请联系管理员。", "Database access denied. Check the account privileges.");
+        Add("network", "无法连接，请检查主机、端口和服务状态。", "Cannot connect. Check the host, port, and service status.");
+        Add("busy", "请先停止定时同步或等待当前任务完成。", "Stop the schedule or wait for the active job.");
+        Add("removeHint", "移除 {0} 的连接配置？此操作不会删除数据库或数据表。", "Remove the connection settings for {0}? Databases and tables are left untouched.");
+        Add("storage", "本机凭据库不可用。请使用环境变量，或检查密钥目录及权限。", "Local credential storage unavailable. Use environment variables or check key storage permissions.");
+        Add("sourceTables", "选择源表", "Choose source table");
+        Add("targetTables", "选择目标表", "Choose destination table");
+        Add("manual", "也可手动填写表名。", "You can also type a table name.");
+        Add("probe", "列出表", "List tables");
+        Add("instance", "实例标识（默认根据物理地址确定）", "Instance ID (defaults to physical address)");
+        Add("unknown", "尚未报告", "Not reported");
+        Add("credentials", "凭据状态", "Credential status");
+        Add("clear", "解除本机凭据绑定", "Disconnect local credentials");
+        Add("clearHint", "解除 {0} 的本机凭据绑定？需重新配置后才能执行。", "Disconnect local credentials for {0}? Configure credentials again before running jobs.");
+        Add("cleanup", "清理过期凭据", "Clean up expired credentials");
+        Add("old", "旧引用保留至少 30 天，清理仅限当前项目已确认被替换的副本。", "Old references are held for at least 30 days. Cleanup applies only to replaced entries for this project.");
+        Add("migration_unavailable", "当前状态库不支持 V2 迁移，请使用 SQLite 状态库。", "V2 migration is unavailable with this state store. Use the SQLite state store.");
+        Add("invalid_schedule", "定时同步参数或管道无效，请检查间隔和所选表。", "Invalid schedule settings or pipeline. Check the interval and selected table.");
+        Add("demo_changed", "示例输入已变化，请重置示例后再试。", "Demo input changed. Reset the demo and try again.");
+        Add("external_daemon_running", "已有外部守护进程在运行，请先停止该进程。", "Another daemon is already running. Stop it first.");
+        Add("port_in_use", "端口已被占用或无法监听，请检查监听地址后重试。", "The address or port is already in use or cannot be bound. Check the listen address and retry.");
+        Add("editing_disabled", "配置编辑已禁用（只读模式）。", "Configuration editing is disabled (read-only mode).");
+        Add("unknownFields", "迁移将忽略以下旧配置字段", "Migration will ignore these legacy fields");
+    }
+}

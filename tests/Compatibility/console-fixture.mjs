@@ -12,6 +12,12 @@ if (origin.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes
   throw new Error('Use an HTTP loopback URL for the temporary localization host.');
 }
 const site = fileURLToPath(new URL('../../src/LetheWake.Host.Web/wwwroot/', import.meta.url));
+const language = process.argv[3] ?? 'zh-CN';
+if (!['zh-CN', 'en-US'].includes(language)) throw new Error('Expected zh-CN or en-US.');
+const english = language === 'en-US';
+const productNames = english
+  ? ['Bearing housing A1', 'Stainless steel valve body', 'Mounting bracket']
+  : ['轴承座 A1', '不锈钢阀体', '装配支架'];
 const today = '2026-12-12';
 const at = hhmmss => `${today}T${hhmmss}+08:00`;
 const now = () => new Date().toISOString();
@@ -29,7 +35,7 @@ const seed = [
 ];
 const columns = ['ORDER_ID', 'CREATE_TIME', 'UPDATE_TIME', 'PRODUCT_ID', 'LINE_ID', 'QTY', 'STATUS'];
 const config = {
-  projectName:appName, language:'zh-CN', stateDbPath:'/demo/state/lethewake.db',
+  projectName:appName, language, stateDbPath:'/demo/state/lethewake.db',
   configFilePath:'/demo/config/lethewake.json', canEditTables:false,
   sources:[
     {name:'mes_oracle',kind:'Oracle',authMode:'ENV:MES_ORACLE_CONN',connectionSummary:'$MES_ORACLE_CONN', fetchSizeBytes:4194304,commandTimeoutSeconds:300},
@@ -56,9 +62,9 @@ const tables=seed.map(([name,sourceTable,pk],i)=>{
   };
 });
 const wides=[
-  {name:wideName,kind:'AsyncMv',description:'工单生产明细',upstreamTables:['mes_work_order','mes_product'],partitionColumn:'CREATE_DAY',distributedByColumn:'ORDER_ID',gracePeriodSeconds:60,
+  {name:wideName,kind:'AsyncMv',description:english?'Work order production details':'工单生产明细',upstreamTables:['mes_work_order','mes_product'],partitionColumn:'CREATE_DAY',distributedByColumn:'ORDER_ID',gracePeriodSeconds:60,
     querySql:"SELECT date_trunc(o.CREATE_TIME, 'day') AS CREATE_DAY,\n       o.ORDER_ID, p.PRODUCT_NAME, o.QTY, o.STATUS\nFROM ods_mfg.ods_mes_work_order o\nJOIN ods_mfg.ods_mes_product p ON o.PRODUCT_ID = p.PRODUCT_ID"},
-  {name:'dws_wms_daily',kind:'SqlScript',description:'仓库每日发货汇总',upstreamTables:['wms_shipment'],partitionColumn:null,distributedByColumn:null,gracePeriodSeconds:60,
+  {name:'dws_wms_daily',kind:'SqlScript',description:english?'Daily warehouse shipments':'仓库每日发货汇总',upstreamTables:['wms_shipment'],partitionColumn:null,distributedByColumn:null,gracePeriodSeconds:60,
     querySql:'INSERT OVERWRITE TABLE ods_mfg.dws_wms_daily\nSELECT DATE(CREATE_TIME) AS SHIP_DAY, SUM(QTY) AS QTY\nFROM ods_mfg.ods_wms_shipment\nGROUP BY DATE(CREATE_TIME);'}
 ];
 const mvStatus=()=>wides.filter(w=>w.kind==='AsyncMv').map(w=>({
@@ -81,12 +87,12 @@ const inspect=tables.map((row,i)=>({
 inspect.push({...inspect[0],checkedAtUtc:at('09:58:00'),mismatches:[],healedPartitions:[]});
 const tasks=[
   {taskId:'demo-running',action:'sync-inc',target:'wms_inventory_log',status:'Running',startedAtUtc:new Date(Date.now()-29000).toISOString(),finishedAtUtc:null,summary:null,errorMessage:null},
-  {taskId:'demo-inspect',action:'inspect-heal',target:'mes_work_order',status:'Succeeded',startedAtUtc:at('10:27:58'),finishedAtUtc:at('10:28:00'),summary:'2 个差异分区，已修复 1 个。',errorMessage:null},
+  {taskId:'demo-inspect',action:'inspect-heal',target:'mes_work_order',status:'Succeeded',startedAtUtc:at('10:27:58'),finishedAtUtc:at('10:28:00'),summary:english?'2 mismatched partitions, 1 repaired.':'2 个差异分区，已修复 1 个。',errorMessage:null},
   {taskId:'demo-failed',action:'sync-inc',target:'mes_work_order',status:'Failed',startedAtUtc:at('10:18:00'),finishedAtUtc:at('10:18:08'),summary:null,errorMessage:'Doris HTTP timeout · retry limit reached'}
 ];
 const heartbeat=()=>({status:'Healthy',code:'watchdog_healthy',detail:'PID=1716, cycles=386',pid:1716,machineName:'sync-demo',state:'Running',cycleCount:386,consecutiveFailures:0,lastBeatUtc:new Date(Date.now()-5000).toISOString(),lastError:null,watchdogAlertCount:0,watchdogActiveIncident:false,watchdogFirstDetectedUtc:null});
 function overview(){
-  return {projectName:appName,defaultLanguage:'zh-CN',compiledSources:['Oracle','MySql'],dorisDatabase:db,dorisEndpoint:config.doris.feHttpEndpoints,
+  return {projectName:appName,defaultLanguage:language,compiledSources:['Oracle','MySql'],dorisDatabase:db,dorisEndpoint:config.doris.feHttpEndpoints,
     tableCount:tables.length,wideTableCount:wides.length,sourceCount:2,watermarkCount:tables.filter(t=>t.watermark).length,
     recentLoadedRows:sync.slice(0,50).reduce((a,r)=>a+r.rowsLoaded,0),recentSyncFailures:sync.slice(0,50).filter(r=>!r.succeeded).length,
     recentMismatches:inspect.slice(0,50).reduce((a,r)=>a+r.mismatches.length,0),recentHealedPartitions:inspect.slice(0,50).reduce((a,r)=>a+r.healedPartitions.length,0),
@@ -107,7 +113,7 @@ function preview(r,wide,n){
   const names=wide?(r.kind==='AsyncMv'?['CREATE_DAY','ORDER_ID','PRODUCT_NAME','QTY','STATUS']:['SHIP_DAY','QTY']):describe(r).schema.columns.map(c=>c.name);
   const rows=Array.from({length:Math.min(20,n)},(_,i)=>{
     const vals=names.map(col=>col.endsWith('DAY')?'2026-12-11':col.endsWith('TIME')?'2026-12-11 10:20:'+String(i).padStart(2,'0'):
-      col==='PRODUCT_NAME'?['轴承座 A1','不锈钢阀体','装配支架'][i%3]:col==='QTY'?100+i*3:col==='STATUS'?['DONE','RUNNING',null,'A&B'][i%4]:col==='LINE_ID'?i%6+1:col==='PRODUCT_ID'?1200+i:970053+i);
+      col==='PRODUCT_NAME'?productNames[i%productNames.length]:col==='QTY'?100+i*3:col==='STATUS'?['DONE','RUNNING',null,'A&B'][i%4]:col==='LINE_ID'?i%6+1:col==='PRODUCT_ID'?1200+i:970053+i);
     return wide?vals:{rowNumber:i+1,rawValues:vals,encodedPayload:vals.join('\x01')+'\x010\x02'};
   });
   return {tableName:r.name,wideTableName:r.name,columns:names,rows,schemaFingerprint:f};

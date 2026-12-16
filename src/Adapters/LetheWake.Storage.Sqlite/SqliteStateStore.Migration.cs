@@ -13,6 +13,10 @@ public sealed partial class SqliteStateStore : IMigrationInventory
         if (!File.Exists(options.DataSource)) return new(false, [], 0, 0);
         await using var conn = new SqliteConnection(options.ToString());
         await conn.OpenAsync(ct);
+        await using (var pragma = new SqliteCommand(SqliteSqlWriter.BusyTimeout, conn))
+        {
+            await pragma.ExecuteNonQueryAsync(ct);
+        }
         using var tx = conn.BeginTransaction(deferred: true);
         var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var entries = new List<MigrationPosition>();

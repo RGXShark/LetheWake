@@ -15,8 +15,7 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
     // Read the whole project even when a provider was removed or the active mapping changed.
     public async Task<IReadOnlyList<OpenWork>> ListOpenWorkAsync(string projectName, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(SqliteSqlWriter.OpenInventory, conn);
         cmd.Parameters.AddWithValue("$project", projectName);
         await using var cursor = await cmd.ExecuteReaderAsync(ct);
@@ -39,8 +38,7 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
 
     public async Task<IReadOnlyList<CheckpointReference>> ListCheckpointsAsync(string projectName, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(SqliteSqlWriter.CheckpointInventory, conn);
         cmd.Parameters.AddWithValue("$project", projectName);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -61,8 +59,7 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
 
     private async Task<SyncWatermark?> ReadByNameAsync(string project, string name, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(SqliteSqlWriter.CheckpointByName, conn);
         cmd.Parameters.AddWithValue("$p", project);
         cmd.Parameters.AddWithValue("$name", name);
@@ -154,15 +151,15 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
             await ExecuteAsync(tx, identity, SqliteSqlWriter.CloseBatches, ct, ("$temp", commit.TemporaryPartition));
         }, ct);
 
-    private async Task WriteAsync(Func<SqliteTransaction, Task> work, CancellationToken ct)
-    {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        using var tx = conn.BeginTransaction();
-        await work(tx);
-        ct.ThrowIfCancellationRequested();
-        tx.Commit();
-    }
+    private Task WriteAsync(Func<SqliteTransaction, Task> work, CancellationToken ct) =>
+        WithWriteGateAsync(async () =>
+        {
+            await using var conn = await OpenConnectionAsync(ct);
+            using var tx = conn.BeginTransaction(deferred: false);
+            await work(tx);
+            ct.ThrowIfCancellationRequested();
+            tx.Commit();
+        }, ct);
 
     private static SqliteCommand Command(SqliteConnection conn, SqliteTransaction? tx, PipelineIdentity identity, string sql)
     {
@@ -193,8 +190,7 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
 
     private async Task<object?> ScalarAsync(PipelineIdentity identity, string sql, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = Command(conn, null, identity, sql);
         return await cmd.ExecuteScalarAsync(ct);
     }
@@ -204,8 +200,7 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
 
     private async Task<IReadOnlyList<T>> ReadAsync<T>(PipelineIdentity identity, string sql, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = Command(conn, null, identity, sql);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var entries = new List<T>();

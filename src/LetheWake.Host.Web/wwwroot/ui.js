@@ -157,7 +157,20 @@ export function patch(el, html, force = false) {
   }
 }
 
+let drawerBack = null;
+export function setDrawerBack(handler) {
+  drawerBack = handler || null;
+}
+function cancelDrawerBack() {
+  if (!drawerBack) return false;
+  const back = drawerBack;
+  drawerBack = null;
+  back();
+  return true;
+}
+
 export function openDrawer({ title, sub = '', body, footer = '', kind }) {
+  drawerBack = null;
   state.drawerKind = kind;
   $('drawer-title').textContent = title;
   $('drawer-sub').textContent = sub;
@@ -171,6 +184,7 @@ export function openDrawer({ title, sub = '', body, footer = '', kind }) {
 }
 
 export function closeDrawer() {
+  drawerBack = null;
   state.drawerKind = null;
   $('drawer').close();
 }
@@ -181,7 +195,10 @@ export function installDialogs() {
     dialog.addEventListener('close', () => {
       if (dialog.contains($('toast-container'))) document.body.append($('toast-container'));
     });
-    $('btn-close-' + id).onclick = () => dialog.close('cancel');
+    $('btn-close-' + id).onclick = () => {
+      if (id === 'drawer' && cancelDrawerBack()) return;
+      dialog.close('cancel');
+    };
     dialog.addEventListener('click', (event) => {
       if (event.target !== dialog) return;
       const box = dialog.getBoundingClientRect();
@@ -190,11 +207,21 @@ export function installDialogs() {
         event.clientX > box.right ||
         event.clientY < box.top ||
         event.clientY > box.bottom
-      )
+      ) {
+        if (id === 'drawer' && cancelDrawerBack()) return;
         dialog.close('cancel');
+      }
     });
+    if (id === 'drawer') {
+      dialog.addEventListener('cancel', (event) => {
+        if (!drawerBack) return;
+        event.preventDefault();
+        cancelDrawerBack();
+      });
+    }
   }
   $('drawer').addEventListener('close', () => {
+    drawerBack = null;
     if (!$('drawer').open) state.drawerKind = null;
   });
 }

@@ -11,13 +11,69 @@ namespace LetheWake.Sources.MySql;
 /// MySQL source adapter (WMS / OA databases) backed by MySqlConnector.
 /// All SQL emission is delegated to MySqlSqlWriter (NameGuard-checked, parameterized).
 /// </summary>
-public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary
+public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITableCatalog<SourceConnectionConfig>, ISourceConnectionBuilder, ISourceConnectionUpdater
 {
+    public async Task<IReadOnlyList<string>> ListTablesAsync(SourceConnectionConfig config, string? schema, CancellationToken ct)
+    {
+        await using var connection = new MySqlConnection(CredentialResolver.ResolveConnectionString(config));
+        await connection.OpenAsync(ct);
+        await using var command = CreateCommand(connection, MySqlSqlWriter.ListTables(schema), config.CommandTimeoutSeconds);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var tables = new List<string>();
+        while (tables.Count < 500 && await reader.ReadAsync(ct))
+            tables.Add(reader.GetString(0));
+        return tables;
+    }
+
+    public string BuildConnectionString(string host, int port, string database, string username, string password,
+        bool sid, string? tls, string? charset)
+    {
+        var builder = new MySqlConnectionStringBuilder
+        {
+            Server = host, Port = (uint)port, Database = database, UserID = username, Password = password
+        };
+        if (!string.IsNullOrEmpty(tls))
+        {
+            if (tls is not ("Preferred" or "Required" or "VerifyCA" or "VerifyFull" or "Disabled"))
+                throw new ArgumentException("connection_invalid");
+            builder.SslMode = Enum.Parse<MySqlSslMode>(tls);
+        }
+        if (!string.IsNullOrEmpty(charset)) builder.CharacterSet = charset;
+        return builder.ConnectionString;
+    }
+
+    public string UpdateConnectionString(string existingConnectionString, string? host, int? port, string? database,
+        string? username, string? password, bool? sid, string? tls, string? charset)
+    {
+        var builder = new MySqlConnectionStringBuilder(existingConnectionString);
+        if (!string.IsNullOrWhiteSpace(host)) builder.Server = host.Trim();
+        if (port is > 0) builder.Port = (uint)port.Value;
+        if (!string.IsNullOrWhiteSpace(database)) builder.Database = database.Trim();
+        if (!string.IsNullOrWhiteSpace(username)) builder.UserID = username.Trim();
+        if (password is not null) builder.Password = password;
+        if (!string.IsNullOrEmpty(tls))
+        {
+            if (tls is not ("Preferred" or "Required" or "VerifyCA" or "VerifyFull" or "Disabled"))
+            {
+                throw new ArgumentException("connection_invalid");
+            }
+
+            builder.SslMode = Enum.Parse<MySqlSslMode>(tls);
+        }
+
+        if (!string.IsNullOrEmpty(charset)) builder.CharacterSet = charset;
+        return builder.ConnectionString;
+    }
+
+    internal static string BuildProbeConnectionString(string connectionString) =>
+        new MySqlConnectionStringBuilder(connectionString) { Pooling = false }.ConnectionString;
+
     public SourceKind Kind => SourceKind.MySql;
 
     public async Task TestConnectionAsync(SourceConnectionConfig connection, CancellationToken ct)
     {
-        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
+        var resolved = CredentialResolver.ResolveConnectionString(connection);
+        await using var conn = new MySqlConnection(BuildProbeConnectionString(resolved));
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, MySqlSqlWriter.WriteProbe(), connection.CommandTimeoutSeconds);
         _ = await cmd.ExecuteScalarAsync(ct);

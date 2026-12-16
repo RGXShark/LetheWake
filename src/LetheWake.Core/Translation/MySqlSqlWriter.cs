@@ -10,6 +10,11 @@ public static class MySqlSqlWriter
 {
     public static SqlStatement WriteProbe() => new("SELECT 1", []);
 
+    public static SqlStatement ListTables(string? schema) => string.IsNullOrWhiteSpace(schema)
+        ? new("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name LIMIT 500", [])
+        : new("SELECT table_name FROM information_schema.tables WHERE table_schema = @db ORDER BY table_name LIMIT 500",
+            [new SqlParam("@db", NameGuard.ValidateIdentifier(schema, "schema"))]);
+
     public static SqlStatement WriteSourceTimeQuery() => new("SELECT CURRENT_TIMESTAMP(6)", []);
 
     public static SqlStatement WriteSelect(TableSyncConfig table, SplitSpec split)

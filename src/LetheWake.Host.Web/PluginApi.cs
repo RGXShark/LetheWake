@@ -104,7 +104,13 @@ public static partial class LetheWakeWebApp
 
     private static string SafeCode(Exception ex)
     {
-        if (ex is IOException && ex is not InvalidDataException) return "config_io_error";
+        if (ex is IOException && ex is not InvalidDataException)
+        {
+            var ioCode = ex.Message.Split(':', 2)[0];
+            return ioCode is "credential_store_permissions" or "credential_store_unavailable"
+                ? ioCode
+                : "config_io_error";
+        }
         var code = ex.Message.Split(':', 2)[0];
         return code.Length is > 2 and < 80 && code.Contains('_') &&
             code.All(c => char.IsAsciiLetterLower(c) || c == '_') ? code : "config_invalid";
@@ -148,7 +154,7 @@ public static partial class LetheWakeWebApp
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                error = SafeCode(ex);
+                error = c.ProviderId.StartsWith("lethewake.", StringComparison.Ordinal) ? ConnectionFailure(ex) : SafeCode(ex);
             }
             results.Add(new { c.Name, kind = c.ProviderId, role = c.Role == "source" ? "Source" : "Sink",
                 ok = error is null, elapsedMs = sw.ElapsedMilliseconds, message = error });
@@ -158,7 +164,7 @@ public static partial class LetheWakeWebApp
     }
 
     private static void MapPlugins(IEndpointRouteBuilder routes, ConfigDocumentStore store, IStateStore state,
-        IConnectorRegistry registry, bool enableEditing)
+        IConnectorRegistry registry, WebTaskManager taskManager, bool enableEditing)
     {
         var api = routes.MapGroup("").AddEndpointFilter(async (context, next) =>
         {
@@ -223,7 +229,11 @@ public static partial class LetheWakeWebApp
 
         async Task<IResult> Edit(HttpRequest request, string resource, string? key, JsonObject? body, CancellationToken ct)
         {
-            if (!enableEditing) return Conflict("config_readonly");
+            if (!enableEditing)
+                return Results.Json(new { error = "editing_disabled", code = "editing_disabled" }, statusCode: 403);
+            if (store.Workspace?.IsManagedRunning == true ||
+                taskManager.ListRecent(100).Any(x => x.Status == "Running"))
+                return Conflict("target_busy");
             if (registry is ICatalogStatus { RestartRequired: true }) return Conflict("plugin_restart_required");
             var expected = request.Headers.IfMatch.ToString().Trim('"');
             if (string.IsNullOrEmpty(expected) || !request.Headers.ContainsKey("X-Catalog-Version"))

@@ -18,6 +18,8 @@ import {
   toast,
 } from './ui.js';
 import { icon } from './visuals.js';
+import { openDatabases } from './database.js';
+import { renderWorkspace, workspaceAction } from './workspace.js';
 import { downstream, eligibleForBatch, inspectionIndex, needsFull, refreshRequested, routeFromHash, setupStep } from './model.js';
 import { renderOverview, currentFocus, selectFocus } from './overview.js';
 import { renderList, renderDetails, running, filterBySource, setFilter } from './views.js';
@@ -105,6 +107,7 @@ function paintShell() {
   $('btn-go-home').setAttribute('aria-label', tr('brand'));
   const running = state.tasks.filter((task) => task.status === 'Running').length;
   const dark = document.documentElement.dataset.theme === 'dark';
+  const dbLabel = t('web.database.title');
   const panelButtons = Object.keys(panels).map((key) =>
     toolButton(
       'btn-open-' + key,
@@ -117,7 +120,8 @@ function paintShell() {
   );
   patch(
     $('tools'),
-    panelButtons.join('') +
+    (state.messages['web.database.title'] && !state.overview?.workspace?.demo ? toolButton('btn-open-databases', 'databases', 'database', dbLabel,
+      '<span class="tool-name">' + esc(dbLabel) + '</span>') : '') + panelButtons.join('') +
       `<button class="tool language" id="btn-lang" lang="${state.lang === 'zh-CN' ? 'en' : 'zh'}"
     aria-label="${tr('lang')}">${tr('langShort')}</button>` +
       toolButton('btn-theme', 'theme', dark ? 'sun' : 'moon', tr(dark ? 'light' : 'dark'), '')
@@ -149,6 +153,7 @@ function render(force = false) {
   $('list').hidden = detail;
   $('details').hidden = !detail;
   paintShell();
+  if (renderWorkspace()) return;
   if (page === 'overview') renderOverview();
   if (detail) {
     renderDetails({ force }).catch(showError);
@@ -290,7 +295,7 @@ async function run(action, tableName, partitionDay = null) {
   const wide = action.startsWith('wide-');
   const row = findNamed(wide ? state.wideTables : state.tables, tableName);
   if (row && running(row, wide)) return toast(flow('busy'), 'info');
-  const key = JSON.stringify([wide, tableName]);
+  const key = JSON.stringify([wide, tableName, action]);
   if (submitting.has(key)) return;
   submitting.add(key);
   try {
@@ -486,6 +491,8 @@ async function onClick(event) {
   closeMenus(event.target);
   if (!el || el.disabled) return;
   const d = el.dataset;
+  if (d.workspace) return workspaceAction(d.workspace);
+  if (d.panel === 'databases' || d.dbName) return openDatabases(d.dbName, d.dbRole === 'sink');
   if (d.setupRole) return openConnection(null, d.setupRole);
   if (d.dismiss) {
     tracked.delete(d.dismiss);

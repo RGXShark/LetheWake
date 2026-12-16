@@ -6,9 +6,9 @@ LetheWake **syncs tables from Oracle and MySQL to Apache Doris 4.x, checks for d
 
 You can rename columns, convert types, map values, and filter rows before writing. Doris handles joins and aggregations. To support another data source, transformation, or destination, build a plugin without recompiling the CLI or Web host.
 
-[Quickstart](#quickstart) · [Supported databases](#databases) · [Plugin development](#plugins) · [Screenshots](#screenshots) · [Deployment](#deployment) · [Roadmap](#roadmap)
+[Quickstart](#quickstart) · [Database setup](#connections) · [Supported databases](#databases) · [Plugin development](#plugins) · [Screenshots](#screenshots) · [Deployment](#deployment) · [Roadmap](#roadmap)
 
-[![LetheWake Overview showing 47 missing work orders in the December 11 Doris partition](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg)
+[![LetheWake Overview showing 47 missing work orders in the December 11 Doris partition](docs/screenshots/en/overview.jpg)](docs/screenshots/en/overview.jpg)
 
 *Overview with sample data. Oracle has 12,840 work orders for December 11. Doris is missing 47 of them.*
 
@@ -32,6 +32,20 @@ You can use Oracle and MySQL sources in the same project. The built-in connector
 <a name="quickstart"></a>
 
 ## Quickstart
+
+### Run the portable build
+
+Download the Windows x64 ZIP or Linux x64 tarball from [GitHub Releases](https://github.com/RGXShark/LetheWake/releases/latest). Check its SHA-256 against `SHA256SUMS.txt` and extract the complete archive. The portable build includes .NET. The source ZIP from GitHub needs the SDK.
+
+- **Windows** — Double-click `Start-LetheWake.cmd`. The launcher opens the browser after the local server is ready. Keep the window open.
+- **Linux** — Run `./lethewake.sh` from the extracted folder and open the loopback URL printed in the terminal. Use a host with ICU, time zone data and standard system libraries.
+- **Try the demo** — Preview five orders. Run and confirm the initial full sync. Append two orders, then run two incremental syncs. The ledger should show 5, 7 and 7 orders. Reset creates a fresh demo directory and leaves the previous one intact.
+- **Create project** — Give the project a name, configure both connections, and choose a source and destination table. Use **List tables** to retrieve up to 500 names, or type a name. Check the schema, key, partition column and sample. For a new Doris table, review the generated SQL in **Schema** and explicitly confirm **Create missing table**. Existing tables are left in place. For custom distribution or replica settings, have the DBA apply the reviewed DDL separately.
+- **Schedule** — After initialization, open the pipeline and choose the sync and inspection intervals. Starting the schedule runs an incremental sync immediately. Check the project's automatic repair settings first. Stop the schedule in the console before switching projects. Closing the browser tab leaves the host running. Press `Ctrl+C` in the terminal to stop the host and its managed daemon. For unattended startup use the service instructions below.
+
+Use **Projects** to return to a saved project. Open a trusted existing configuration by passing its absolute path to the Windows launcher or `./lethewake.sh --config /absolute/path/project.json`. Review the [field guide](docs/CONNECTIONS.md) for credential rotation, host permissions, V1 migration, rollback and setup from source. See [START.md](deploy/START.md) for paths and commands.
+
+### Build from source
 
 **You can explore the console and run a sample sync without a database.** The repository includes example pipelines for work orders and inventory transactions. The test below supplies its own data.
 
@@ -119,6 +133,75 @@ Do not connect to business databases or write to them. Give me the console URL, 
 | The console opens but shows no runs or heartbeat | The Web host and the sync daemon run separately. Opening the console does not start the daemon or sync any tables. |
 | Pipeline names appear but previews fail | Names come from the configuration file. Source samples and wide table previews require access to the corresponding database. |
 
+<a name="connections"></a>
+
+## Configure connections and prepare your databases
+
+**If you see three `missing_secret_env` messages, the Web host is already running.** The sample names two sources and a destination but supplies no credentials. You can skip this step to explore the UI or run the offline test. For your first real sync, use test databases and a copy such as `configs/local.demo.json`.
+
+### Set up a connection in the browser
+
+1. Open `http://127.0.0.1:5080/` on the machine running the Web host. Click **Manage connections** in the top right, or run **Test connections** and select **Configure connection** on a missing-credentials result. This editor requires local access and configuration editing to be enabled.
+2. For the sample, edit `mes_oracle` or `wms_mysql`, then `Doris`. To try one source, configure just that source and the destination. The overview checks every configured connection, so unused examples may still report errors. Run only your chosen pipeline.
+3. Select **Encrypted on this computer** and enter your actual settings and password. **Test connection** checks the draft without saving or syncing. Click **Save connection** and confirm. Reopen it with **Keep current credentials** to test the saved settings. Re-enter credentials to replace them. The stored password is never displayed.
+4. Open your pipeline under **Pipelines** and inspect **Schema** and **Preview**. A successful connection test checks sign-in. Verify table reads, load permissions, partition replacement and view refresh separately.
+
+| Connection | Example entries | What to verify |
+| --- | --- | --- |
+| Oracle | `oracle.example.com`, `1521`, `ORCLPDB1`, `mes_ro` | Enter the service name by default. Select **Use SID** only if your DBA provided a SID. Set the table owner `MES` in the pipeline. |
+| MySQL | `mysql.example.com`, `3306`, `wms`, `wms_ro` | The database is the default when no schema is specified. Check the actual port. |
+| Doris | Query host `fe.example.com`, query port `9030`, FE HTTP URL `http://fe.example.com:8030`, database `ods_mfg`, dedicated writer account | Replace the example IPs and user. Separate multiple FE URLs with commas. Confirm Stream Load can reach the BE nodes. Check `BeHttpEndpoints` when using direct BE connections. |
+
+| Oracle | MySQL |
+| :---: | :---: |
+| [![Configure Oracle service name and account](docs/screenshots/en/connections.jpg)](docs/screenshots/en/connections.jpg) | [![Configure MySQL database and account](docs/screenshots/en/mysql.jpg)](docs/screenshots/en/mysql.jpg) |
+
+Local storage writes a reference starting with `LETHEWAKE_LOCAL_` into `ConnectionStringEnv` or `PasswordEnv`. LetheWake resolves it from encrypted records in the running account's local application data directory. It leaves system environment variables unchanged. Use the same machine, OS account and configuration file for the Web host, CLI and daemon. Optionally set `LETHEWAKE_CREDENTIAL_HOME` to the same absolute path before starting each process. Protect that directory and its key. Never commit or share them. Reconfigure credentials when moving to a different account or machine. For containers, shared hosts or separate service accounts, consider environment variables supplied by your deployment.
+
+### Use existing environment variables
+
+The source variables contain **full connection strings**. The Doris variable contains **only the password**. Select **Use environment variables** and enter the variable name in the console. In Windows PowerShell 5.1, run the commands below from the repository root in the same terminal. Supply the real values at the prompts. Stop an existing Web host with `Ctrl+C` first. Skip the line for any unused source.
+
+| Variable | Value format |
+| --- | --- |
+| `MES_ORACLE_CONN` | `User Id=mes_ro;Password=<password>;Data Source=oracle.example.com:1521/ORCLPDB1;` |
+| `WMS_MYSQL_CONN` | `Server=mysql.example.com;Port=3306;Database=wms;User ID=wms_ro;Password=<password>;` |
+| `DORIS_PASSWORD` | Doris account password only |
+
+```powershell
+$env:MES_ORACLE_CONN = (Get-Credential -UserName 'MES_ORACLE_CONN' -Message 'Paste the full Oracle connection string into the password field').GetNetworkCredential().Password
+$env:WMS_MYSQL_CONN = (Get-Credential -UserName 'WMS_MYSQL_CONN' -Message 'Paste the full MySQL connection string into the password field').GetNetworkCredential().Password
+$env:DORIS_PASSWORD = (Get-Credential -UserName 'DORIS_PASSWORD' -Message 'Enter the Doris password').GetNetworkCredential().Password
+dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
+```
+
+These values apply to the current PowerShell session and subsequently launched child processes. Configure other shells, Windows services and Linux daemons separately and restart them. See [Deployment](#deployment) for a Linux environment file. Set the Doris query and HTTP addresses separately. Keep actual credentials out of issues, screenshots and version control.
+
+### Prepare Oracle
+
+Ask your DBA for the service name, listener address and port, schema and table names. Confirm connectivity from the host running LetheWake. The following grants assume an existing dedicated account `MES_RO`. Have an authorized DBA substitute the actual names and run them in the correct PDB.
+
+```sql
+GRANT CREATE SESSION TO MES_RO;
+GRANT SELECT ON MES.WORK_ORDER TO MES_RO;
+```
+
+- **Full and timestamp-based syncs**. The default `UpdateTime` strategy needs no materialized view log. Verify that `MES.WORK_ORDER` has a stable key `ORDER_ID`, an immutable partition timestamp `CREATE_TIME` and an `UPDATE_TIME` that changes on every edit. The example also reads `PRODUCT_ID`, `LINE_ID`, `QTY` and `STATUS`. Match the actual identifier case. Verify that the sync account can see the columns, primary key metadata and sample rows. Evaluate an index on the update timestamp for your workload.
+- **Optional OracleMlog**. For hard deletes, have the DBA check existing materialized view logs and their consumers first. Follow [Oracle log setup](#oracle-mlog) to verify the primary key, sequence and additional partition column, and configure the actual log table name. Grant read access to the log table for cross-schema reads. Leave automatic cleanup off. Timestamp-based sync accounts need no delete privilege. See [Oracle's log documentation](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/CREATE-MATERIALIZED-VIEW-LOG.html).
+
+### Prepare MySQL
+
+Ask the DBA to confirm the port and database and provision a dedicated account for the actual sync host. This example assumes the account already exists. Replace `sync-host.example.com` with the host part of that MySQL account.
+
+```sql
+GRANT SELECT ON `wms`.`inventory_log` TO 'wms_ro'@'sync-host.example.com';
+```
+
+- Check that the account can read `wms.inventory_log` and see the column and primary key metadata. The sample uses `id`, `create_time`, `update_time`, `warehouse_id`, `sku_code` and `delta_qty`. Keep the primary key `id` and partition timestamp `create_time` stable. Have the application update `update_time` on every edit.
+- Timestamp-based MySQL sync requires neither binlog nor replication privileges. The sample uses a 120-second lookback. Adjust `LookbackSeconds` for transaction delays and verify time zones and timestamp precision. Use daily checks to detect hard deletes and missed edits. See [MySQL GRANT](https://dev.mysql.com/doc/refman/8.4/en/grant.html).
+
+For either source, run a full sync on a test table. Change one row and its update timestamp, run an incremental sync, and check that row in Doris. Finish with a read-only partition check. For custom tables, review the table names, columns, checksums, destination and downstream views in [Sync your own table](#sync-table).
+
 <a name="plugins"></a>
 
 ## Build a plugin
@@ -158,15 +241,15 @@ A database joins the support matrix only after its read, write, recovery, and re
 
 ## Explore the Web console
 
-The screenshots show the Chinese interface with sample data. Click any image to open it at full size.
+The screenshots show the English interface with sample data. Click any image to open it at full size.
 
 | Pipelines | Partition checks |
 | :---: | :---: |
-| [![Six Oracle and MySQL pipelines with rows written, run status, and partition checks](docs/screenshots/pipelines.jpg)](docs/screenshots/pipelines.jpg) | [![Work order checks showing a 47-row discrepancy on December 11 and a December 10 repair awaiting verification](docs/screenshots/inspections.jpg)](docs/screenshots/inspections.jpg) |
+| [![Six Oracle and MySQL pipelines with rows written, run status, and partition checks](docs/screenshots/en/pipelines.jpg)](docs/screenshots/en/pipelines.jpg) | [![Work order checks showing a 47-row discrepancy on December 11 and a December 10 repair awaiting verification](docs/screenshots/en/inspections.jpg)](docs/screenshots/en/inspections.jpg) |
 
 | Wide tables | SVG library |
 | :---: | :---: |
-| [![A wide table with two upstream tables, their check results, and sample rows](docs/screenshots/wide-table.jpg)](docs/screenshots/wide-table.jpg) | [![Console wordmark and icons for tasks, partitions, and data sync](docs/screenshots/visuals.jpg)](docs/screenshots/visuals.jpg) |
+| [![A wide table with two upstream tables, their check results, and sample rows](docs/screenshots/en/wide-table.jpg)](docs/screenshots/en/wide-table.jpg) | [![Console wordmark and icons for tasks, partitions, and data sync](docs/screenshots/en/visuals.jpg)](docs/screenshots/en/visuals.jpg) |
 
 1. In **Overview**, select a table to see its source, Doris destination, and downstream wide tables. Choose a date to inspect row counts and checksums.
 2. In **Pipelines**, add or edit a pipeline, inspect the source schema, preview rows, and review the suggested Doris DDL.
@@ -176,6 +259,8 @@ The screenshots show the Chinese interface with sample data. Click any image to 
 6. Open the [SVG library](http://127.0.0.1:5080/visuals.html) from the footer to browse and download icons by purpose. See [symbols.svg](src/LetheWake.Host.Web/wwwroot/symbols.svg), [visuals.js](src/LetheWake.Host.Web/wwwroot/visuals.js), and [visuals.css](src/LetheWake.Host.Web/wwwroot/visuals.css) for the icons, data flow diagrams, and partition views.
 
 The console supports English and Chinese, light and dark themes, and serves its assets locally. **You can browse the overview and pipeline list without connecting to your databases.** Testing connections, reading schemas and samples, previewing wide tables, and running syncs all access the relevant databases.
+
+<a name="sync-table"></a>
 
 ## Sync your own table to Doris
 
@@ -374,6 +459,8 @@ The source account needs read access to the tables and their metadata. Oracle ca
 | `FromSequence` | For Oracle log-based incremental syncs, set `InitialSequence` to the last sequence number already processed. Reads start after that number. |
 
 </details>
+
+<a name="oracle-mlog"></a>
 
 <details>
 <summary>Oracle change logs and deletes</summary>

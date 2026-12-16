@@ -54,6 +54,7 @@ internal static partial class Program
 
         original.Validate();
         var before = original.Config;
+        var unknownFields = ConfigDocument.FindUnknownV1Fields(before);
         var json = ConfigDocument.Migrate(before).ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         var candidate = ConfigDocument.Parse(json, output ?? GetOption(args, "--config") ?? "configs/lethewake.sample.json");
         new HostConfiguration(candidate).Validate(registry);
@@ -79,11 +80,11 @@ internal static partial class Program
             await using var writer = new StreamWriter(stream);
             await writer.WriteAsync(json.AsMemory(), ct);
         }
-        if (HasFlag(args, "--json")) Json(new { dryRun = dry, output, restart = true, checks, state = snapshot });
+        if (HasFlag(args, "--json")) Json(new { dryRun = dry, output, restart = true, unknownFields, checks, state = snapshot });
         else
         {
             Console.WriteLine(Messages.Format(lang, "plugins.migration", output ?? "--dry-run", checks.Count));
-            Json(new { checks, state = snapshot });
+            Json(new { unknownFields, checks, state = snapshot });
         }
         return 0;
     }

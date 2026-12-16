@@ -319,11 +319,12 @@ function refreshButton() {
   return `<button type="button" class="btn ghost sm" data-detail-refresh>${icon('refresh', 15)}${esc(t('web.btn.refresh'))}</button>`;
 }
 
-function sqlSection(title, sql, schema) {
+function sqlSection(title, sql, schema, token) {
   return `<div class="dt-title">
     <h3>${label(title)}</h3>
     <div class="dt-actions">
       ${refreshButton()}
+      ${token ? `<button type="button" class="btn sm" data-create-destination="${esc(token)}">${esc(t('web.workspace.createTarget'))}</button>` : ''}
       ${schema ? `<button type="button" class="btn sm ghost" id="btn-dl-ddl">${icon('download', 15)}${esc(t('web.btn.download_sql'))}</button>` : ''}
       <button type="button" class="btn sm" id="${schema ? 'btn-cp-ddl' : 'btn-w-copy'}" data-detail-copy>${icon('copy', 15)}${label('copy')}</button>
     </div>
@@ -334,7 +335,7 @@ function sqlSection(title, sql, schema) {
 function schema(report) {
   const cols = report.schema?.columns || [];
   return (
-    (report.dorisDdl || report.ddl ? sqlSection('ddl', report.dorisDdl || report.ddl, true) : refreshButton()) +
+    (report.dorisDdl || report.ddl ? sqlSection('ddl', report.dorisDdl || report.ddl, true, report.creationToken) : refreshButton()) +
     (report.inputColumns?.length ? '<p class="dt-note">' + esc(pluginText('input')) + ' · ' +
       esc(report.inputColumns.join(', ')) + '</p><p class="dt-note">' + esc(pluginText('output')) + ' · ' +
       esc((report.outputColumns || cols.map(c => c.name)).join(', ')) + '</p>' : '') +
@@ -423,7 +424,20 @@ function createView(body, kind, row, tab) {
     const button = e.target.closest('button');
     if (!button || !isActive(view)) return;
     const code = view.content.querySelector('.dt-sql code');
-    if (button.dataset.scriptId) {
+    if (button.dataset.createDestination) {
+      const token=button.dataset.createDestination;
+      const target=[view.row.targetName || state.overview.dorisDatabase,view.row.targetTable].join('.');
+      confirmAction({title:t('web.workspace.createTarget'),message:t('web.workspace.createNote',target),danger:true}).then(async yes=>{
+        if(!yes || !isActive(view) || !button.isConnected) return;
+        button.disabled=true;
+        try {
+          await api('/api/tables/'+encodeURIComponent(view.name)+'/create-target',{method:'POST',
+            headers:{'X-LetheWake-Editor':'1'},body:JSON.stringify({token,confirmed:true})});
+          toast(t('web.workspace.created'),'ok');
+        } catch (e) { toast(state.messages['web.workspace.'+e.message] || state.messages['web.database.'+e.message] || explainFailure(e.message),'error'); }
+        finally { button.disabled=false; }
+      });
+    } else if (button.dataset.scriptId) {
       void reviewScript(view, button.dataset.scriptId);
     } else if (button.hasAttribute('data-detail-refresh')) {
       view.explicitRead = true;
@@ -526,7 +540,7 @@ export async function renderDetailTab(kind, row, tab, { force = false } = {}) {
     // The header and history must describe the same snapshot.
     const data = tab === 'inspections' && same(state.inspectedTable, row.name)
       ? state.tableInspections
-      : await api(endpoint(kind, row, tab), { signal: controller.signal });
+      : await api(endpoint(kind, row, tab), { signal: controller.signal, headers: tab === 'schema' ? {'X-LetheWake-Editor':'1'} : {} });
     if (!isActive(view) || controller.signal.aborted) return;
     replaceContent(view, renderContent(kind, view.row, tab, data));
     view.feedback.hidden = true;

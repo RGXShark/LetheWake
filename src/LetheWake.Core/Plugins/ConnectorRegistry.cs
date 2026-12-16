@@ -28,6 +28,7 @@ internal sealed class BuiltInSource(ISourceAdapter adapter) : IProvider
             ? ["describe", "preview", "full", "UpdateTime", "OracleMlog", "partition", "delete"]
             : ["describe", "preview", "full", "UpdateTime", "partition"],
         [new("ConnectionStringEnv", "env", "连接串环境变量", "Connection environment variable", true),
+         new("FetchSizeBytes", "int", "读取缓存", "Fetch size", Minimum: 1, AffectsMapping: false),
          new("CommandTimeoutSeconds", "int", "查询超时", "Query timeout", Minimum: 1, AffectsMapping: false)],
         adapter.Kind.ToString(), adapter.Kind.ToString());
 }
@@ -45,6 +46,8 @@ internal sealed class BuiltInTarget(IDorisSink adapter) : IProvider
          new("DirectToBe", "bool", "直连 BE", "Direct to BE"),
          new("Username", "string", "用户名", "User"),
          new("PasswordEnv", "env", "密码环境变量", "Password environment variable"),
+         new("HttpTimeoutSeconds", "int", "HTTP 超时", "HTTP timeout", Minimum: 1, AffectsMapping: false),
+         new("Compression", "enum", "压缩", "Compression", Choices: ["None", "Gzip", "Zstd"], AffectsMapping: false),
          new("ReadStreamLoadHistory", "bool", "查询写入历史", "Check load history")], "Apache Doris", "Apache Doris");
 }
 

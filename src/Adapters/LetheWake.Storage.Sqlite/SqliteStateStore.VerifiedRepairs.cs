@@ -37,8 +37,7 @@ public sealed partial class SqliteStateStore : IVerifiedRepairStore
     private async Task<IReadOnlyList<VerifiedRepair>> ReadVerifiedRepairsAsync(
         string projectName, long sinceTicks, int limit, CancellationToken ct)
     {
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(SqliteSqlWriter.VerifiedRepairs, conn);
         cmd.Parameters.AddWithValue("$project", projectName);
         cmd.Parameters.AddWithValue("$since", sinceTicks);

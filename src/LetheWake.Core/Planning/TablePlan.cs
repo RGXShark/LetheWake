@@ -123,7 +123,7 @@ public sealed record TablePlan(PipelineIdentity Identity, string SourceKey)
     private static (string Instance, string? Owner) SourceIdentity(SourceConnectionConfig source, string alias)
     {
         var raw = string.IsNullOrWhiteSpace(source.ConnectionStringEnv)
-            ? source.ConnectionString : Environment.GetEnvironmentVariable(source.ConnectionStringEnv);
+            ? source.ConnectionString : Security.LocalCredentialStore.Read(source.ConnectionStringEnv, Security.LocalCredentialStore.SourceScope(source));
         if (string.IsNullOrWhiteSpace(raw)) return (source.InstanceId ?? source.ConnectionStringEnv ?? alias, null);
 
         // Never put credentials or the complete connection string into a checkpoint or log.

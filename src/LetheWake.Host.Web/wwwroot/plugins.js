@@ -1,11 +1,12 @@
-import { $, api, closeDrawer, confirmAction, esc, explainFailure, openDrawer, state, t, toast } from './ui.js';
+import { $, api, closeDrawer, confirmAction, esc, explainFailure, openDrawer, setDrawerBack, state, t, toast } from './ui.js';
 import { icon } from './visuals.js';
+import { openProviderDatabase } from './database.js';
 
 export const pluginText = (key, ...args) => t('web.plugins.' + key, ...args);
 const msg = pluginText;
 const ux = (key, ...args) => t('web.connections.' + key, ...args);
 export const v2 = () => state.overview?.formatVersion === 2 || state.config?.formatVersion === 2;
-export const canEdit = () => !v2() || (!state.overview?.pluginRestartRequired && !state.catalog?.restartRequired &&
+export const canEdit = () => !v2() || (!state.overview?.workspace?.demo && !state.overview?.pluginRestartRequired && !state.catalog?.restartRequired &&
   state.catalog?.canEdit && state.connections?.canEdit &&
   (!state.catalog.configVersion || state.catalog.configVersion === state.connections.configVersion) &&
   (!state.catalog.catalogVersion || state.catalog.catalogVersion === state.connections.catalogVersion) &&
@@ -150,9 +151,19 @@ export function transformSection() {
 export function bindTransforms(form, existing) {
   const list = form.querySelector('#transform-list');
   const rows = new WeakMap();
+  const missing = [];
   function add(id, saved, index) {
     const d = available('transform').find(x => x.id === id);
-    if (!d) throw new Error(msg('restore', id));
+    if (!d) {
+      missing.push(id);
+      const row = document.createElement('section');
+      row.className = 'transform-step transform-missing';
+      row.setAttribute('role', 'alert');
+      row.innerHTML = '<div class="plugin-controls"><strong>' + esc(id) + '</strong></div>' +
+        '<p class="conn-warning">' + esc(msg('restore', id)) + '</p>';
+      list.append(row);
+      return;
+    }
     const row = document.createElement('section');
     row.className = 'transform-step';
     row.innerHTML = '<div class="plugin-controls"><strong>' + esc(localized(d)) + '</strong>' +
@@ -169,9 +180,14 @@ export function bindTransforms(form, existing) {
   }
   existing?.transforms?.forEach((x, i) => add(x.providerId, x, i));
   const picker = form.querySelector('#transform-provider');
-  form.querySelector('#add-transform').disabled = !picker.value;
-  form.querySelector('#add-transform').onclick = () => add(picker.value);
-  return () => [...list.children].map(node => rows.get(node)());
+  const addButton = form.querySelector('#add-transform');
+  if (addButton) {
+    addButton.disabled = !picker?.value;
+    addButton.onclick = () => { if (picker?.value) add(picker.value); };
+  }
+  const collect = () => [...list.children].map(node => rows.get(node)?.()).filter(Boolean);
+  collect.missing = missing;
+  return collect;
 }
 
 function connectionError(code) {
@@ -227,11 +243,11 @@ export function openConnection(item = null, preferredRole = null) {
   editConnection(item, preferredRole, guided ? {} : null, back);
 }
 
-function editConnection(item, preferredRole, flow, back) {
+function editConnection(item, preferredRole, flow, back, draft = null) {
   const snapshot = state.connections;
   if (!v2() || !canEdit() || item?.readOnly) return toast(msg('readonly'), 'error');
   const locked = item ? ' disabled' : '';
-  const role = item?.role || (preferredRole === 'sink' ? 'sink' : 'source');
+  const role = draft?.role || item?.role || (preferredRole === 'sink' ? 'sink' : 'source');
   const required = (key) => esc(msg(key)) + ' <span class="conn-star" aria-hidden="true">*</span>';
   openDrawer({
     kind: 'editor', title: msg(item ? 'editConnection' : 'newConnection'),
@@ -246,23 +262,24 @@ function editConnection(item, preferredRole, flow, back) {
           </label>
           <label class="editor-field">
             <span>${required('provider')}</span>
-            <select required id="conn-provider"${locked}>${providers(role, item?.providerId)}</select>
+            <select required id="conn-provider"${locked}>${providers(role, draft?.providerId ?? item?.providerId)}</select>
             <small id="conn-provider-hint"></small>
           </label>
           <label class="editor-field">
             <span>${required('alias')}</span>
-            <input required id="conn-name"${locked} value="${esc(item?.name)}" spellcheck="false">
+            <input required id="conn-name"${locked} value="${esc(draft?.alias ?? item?.name)}" spellcheck="false">
             <small>${esc(ux('nameHint'))}</small>
           </label>
           <label class="editor-field">
             <span id="conn-instance-label"></span>
-            <input id="conn-instance" value="${esc(item?.instanceId)}" spellcheck="false">
+            <input id="conn-instance" value="${esc(draft?.instance ?? item?.instanceId)}" spellcheck="false">
             <small id="conn-instance-hint"></small>
           </label>
         </div>
       </section>
       <section class="editor-section" id="conn-parameters">
         <h4>${esc(ux('parameters'))}</h4>
+        <button class="btn sm" type="button" id="conn-built-in" hidden>${icon('database', 16)}${esc(t('web.database.edit'))}</button>
         <div id="conn-options" class="editor-grid"></div>
       </section>
       ${item ? `<p class="conn-warning">${esc(ux('progress'))}</p>` : ''}
@@ -272,6 +289,7 @@ function editConnection(item, preferredRole, flow, back) {
       <button class="btn ghost" id="conn-cancel">${esc(t('web.btn.cancel'))}</button>
       <button class="btn primary" id="conn-submit" form="plugin-form" type="submit">${esc(ux('save'))}</button>`
   });
+  if (back && back !== closeDrawer) setDrawerBack(back);
   $('drawer-body').scrollTop = 0;
   const form = $('plugin-form');
   const roleNode = $('conn-role');
@@ -286,6 +304,19 @@ function editConnection(item, preferredRole, flow, back) {
   function refreshProvider() {
     const d = available(roleNode.value).find(x => x.id === provider.value);
     const external = d && !d.id.startsWith('lethewake.');
+    const database = $('conn-built-in');
+    database.hidden = !state.messages['web.database.title'] ||
+      !['lethewake.mysql','lethewake.oracle','lethewake.doris'].includes(d?.id);
+    database.onclick = () => {
+      const draft = { role: roleNode.value, providerId: provider.value, alias: alias.value, instance: instance.value };
+      const reopen = () => editConnection(item, draft.role, flow, back, draft);
+      openProviderDatabase(d.id, alias.value.trim(), !item, reopen, name => {
+        const saved = state.connections?.items?.find(c => c.name === name);
+        if (flow && saved && !saved.readOnly) return savedConnection(saved, flow);
+        closeDrawer();
+        toast(msg('saved'), 'ok');
+      });
+    };
     $('conn-role-hint').textContent = ux(roleNode.value === 'source' ? 'sourceHint' : 'sinkHint');
     $('conn-provider-hint').textContent = d ? d.id : ux('missing');
     $('conn-provider-hint').classList.toggle('editor-error', !d);
@@ -301,7 +332,10 @@ function editConnection(item, preferredRole, flow, back) {
   provider.onchange = refreshProvider;
   refreshProvider();
   (item ? instance : alias).focus({ preventScroll: true });
-  cancel.onclick = back;
+  cancel.onclick = () => {
+    setDrawerBack(null);
+    (back || closeDrawer)();
+  };
   form.oninput = () => {
     error.hidden = true;
     for (const field of form.querySelectorAll('[aria-invalid]')) field.removeAttribute('aria-invalid');
@@ -314,10 +348,11 @@ function editConnection(item, preferredRole, flow, back) {
   }
   function changes() {
     const name = alias.value.trim();
+    const known = state.connections?.items || snapshot.items || [];
     if (!name) reject(alias, msg('required', msg('alias')));
-    if (!item && snapshot.items.some(c => c.name.toLowerCase() === name.toLowerCase())) reject(alias, ux('duplicate'));
+    if (!item && known.some(c => c.name.toLowerCase() === name.toLowerCase())) reject(alias, ux('duplicate'));
     if (!provider.value) reject(provider, ux('missing'));
-    if (!item && provider.value === 'lethewake.doris' && snapshot.items.some(c => c.providerId === provider.value))
+    if (!item && provider.value === 'lethewake.doris' && known.some(c => c.providerId === provider.value))
       reject(provider, ux('oneDoris'));
     const id = instance.value.trim();
     if (!id && instance.required) reject(instance, msg('required', msg('instance')));
@@ -333,7 +368,7 @@ function editConnection(item, preferredRole, flow, back) {
       if (removeButton) removeButton.disabled = true;
       save.textContent = ux('saving');
       saved = await api('/api/v2/connections' + (item ? '/' + encodeURIComponent(item.name) : ''), {
-        method: remove ? 'DELETE' : item ? 'PUT' : 'POST', headers: headersFor(snapshot),
+        method: remove ? 'DELETE' : item ? 'PUT' : 'POST', headers: headersFor(state.connections || snapshot),
         body: draft && JSON.stringify(draft)
       });
     } catch (e) {

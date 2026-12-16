@@ -6,7 +6,7 @@ LetheWake 用来**在数据库之间做全量和增量同步，并自动核对�
 
 **目前内置的数据库同步路径是 Oracle / MySQL → Apache Doris 4.x。** 写入前可以逐行改名、转换类型、映射值或过滤数据。多表关联和汇总仍然在 Doris 中执行。也可以单独开发读取、转换或写入插件，不需要重新编译 CLI 和 Web。
 
-[快速上手](#quickstart) · [数据库支持](#databases) · [插件开发](#plugins) · [控制台截图](#screenshots) · [部署与运维](#deployment) · [未来方向](#roadmap)
+[快速上手](#quickstart) · [连接配置](#connections) · [数据库支持](#databases) · [插件开发](#plugins) · [控制台截图](#screenshots) · [部署与运维](#deployment) · [未来方向](#roadmap)
 
 [![LetheWake 运行总览，工单表从 Oracle 同步到 Doris，12 月 11 日的分区少了 47 行](docs/screenshots/overview.jpg)](docs/screenshots/overview.jpg)
 
@@ -32,6 +32,20 @@ LetheWake 用来**在数据库之间做全量和增量同步，并自动核对�
 <a name="quickstart"></a>
 
 ## 第一次使用，如何打开 LetheWake
+
+### 直接使用免安装包
+
+从 [GitHub Releases](https://github.com/RGXShark/LetheWake/releases/latest) 下载 Windows x64 ZIP 或 Linux x64 压缩包，对照 `SHA256SUMS.txt` 核对文件后完整解压。免安装包包含 .NET 运行时。从 GitHub 下载源码 ZIP 时，仍需按下文安装 SDK。
+
+- **Windows**。双击 `Start-LetheWake.cmd`。服务就绪后自动打开浏览器，运行期间保留窗口。
+- **Linux**。在解压目录运行 `./lethewake.sh`，访问终端打印的本机地址。系统需安装 ICU、时区数据和基础运行库。
+- **体验示例**。预览五笔本地订单，确认首次全量。追加两笔，运行两次增量。账本应依次显示 5、7、7 笔。重置会创建新的独立目录，原示例保留。
+- **创建项目**。命名项目，配置两端连接，选择源表和目标表。「列出表」最多返回 500 个名称，也能手填。核对结构、主键、分区列和样本。目标表尚未建立时，先在「结构」检查 SQL，单独确认「创建缺失的目标表」。已有表不会被替换。需要自定义分桶或副本数时请 DBA 审核后单独执行。
+- **定时同步**。完成初始化后进入管道，设置增量与巡检间隔。启动后立即执行一次增量，操作前核对项目的自动修复设置。切换项目前先停止定时同步。关闭浏览器标签页不会停止服务，在终端按 `Ctrl+C` 退出 Web 和它启动的定时进程。开机自启请使用下方的服务部署方法。
+
+在「项目」中重新打开已保存的项目。也可以向 Windows 启动器传入可信配置文件绝对路径，Linux 使用 `./lethewake.sh --config /绝对路径/project.json`。凭据轮换、账户权限、V1 迁移、回退步骤和源码启动方式见[配置字段手册](docs/CONNECTIONS.zh-CN.md)。项目目录及启动命令见 [START.md](deploy/START.md)。
+
+### 从源码运行
 
 **只想看看页面，或者了解一次同步是怎么完成的，可以先不准备数据库。** 仓库里附带了工单表和库存流水表的配置示例，测试也会自行准备数据。先启动本地 Web 服务，再用浏览器访问它。直接打开 `wwwroot/index.html` 无法读取管道配置和同步记录。
 
@@ -121,6 +135,75 @@ dotnet test tests/LetheWake.Tests -c Release --no-build --filter "FullyQualified
 | 网页能打开，但没有记录或心跳 | Web 和定时同步程序分别运行。只打开网页不会自动同步表，也不会启动守护进程。 |
 | 能看到表名，点开样本或宽表详情却报错 | 列表里的名称来自配置文件。读取源表样本和预览宽表结果需要连接对应数据库。 |
 
+<a name="connections"></a>
+
+## 连接管理与数据库准备
+
+**第一次看到三条红色的 `missing_secret_env` 时，Web 已经启动成功。** 示例里有两条读取连接和一个写入目标，名称指向环境变量。只看页面或跑上面的离线测试可以跳过这一步。要连接真实数据，先用测试库和 `configs/local.demo.json` 副本。
+
+### 从网页配置
+
+1. 在运行 Web 的电脑上打开 `http://127.0.0.1:5080/`，点击右上角 **连接管理**，也可在 **测连通** 后点击缺凭据的 **配置连接**。远程访问和禁止编辑时，此编辑器不可用。
+2. 用示例时直接编辑 `mes_oracle` 或 `wms_mysql`，再编辑 `Doris`。如果只用一种源，只需配置要运行的那条管道和目标。总览仍会检查所有已配置连接，未使用的示例可能继续报错。执行前按管道名选择单表。
+3. 选择 **本机加密保存**，按下表填入实际参数和密码。点击 **测试连接** 可以先验证草稿。测试不会保存配置或同步数据。点击 **保存连接** 并确认，再打开这条连接，选择 **保留现有凭据** 复测。更换登录信息时重新填写，原密码不会回显。
+4. 在 **同步管道 → 管道详情** 检查结构和预览。连接成功只说明登录探测通过。表读取、目标写入、分区替换和视图刷新权限要分别核对。
+
+| 连接 | 表单示例 | 需要替换的内容 |
+| --- | --- | --- |
+| Oracle | `oracle.example.com`、`1521`、`ORCLPDB1`、`mes_ro` | 默认填写 Service Name。仅 DBA 提供 SID 时勾选 **使用 SID**。`MES` 是表所属 schema，在管道里配置 |
+| MySQL | `mysql.example.com`、`3306`、`wms`、`wms_ro` | 数据库名决定未指定 schema 时的默认库，端口以实际部署为准 |
+| Doris | 查询主机 `fe.example.com`、查询端口 `9030`、FE HTTP 地址 `http://fe.example.com:8030`、库 `ods_mfg`、专用写入账户 | 替换示例 IP 和用户。多个 FE 地址用英文逗号分隔。确认 Stream Load 所需的 BE 地址可达，直连 BE 时另核对 `BeHttpEndpoints` |
+
+| Oracle 连接 | MySQL 连接 |
+| :---: | :---: |
+| [![配置 Oracle 服务名和登录信息](docs/screenshots/connections.jpg)](docs/screenshots/connections.jpg) | [![配置 MySQL 库名和登录信息](docs/screenshots/mysql.jpg)](docs/screenshots/mysql.jpg) |
+
+本机保存会在配置的 `ConnectionStringEnv` 或 `PasswordEnv` 中写入 `LETHEWAKE_LOCAL_` 开头的引用。LetheWake 从运行账户的本地应用数据目录读取加密记录，系统环境变量保持不变。请使用同一台机器、同一操作系统账户和同一份配置运行 Web、CLI 和守护进程。可在启动前统一指定绝对路径 `LETHEWAKE_CREDENTIAL_HOME`。妥善保护该目录及密钥，不要提交或共享。换机器或账户后需要重新绑定。使用共享机器、容器或不同服务账户时建议由部署方提供环境变量。
+
+### 使用已有 ENV
+
+源端变量的值是**完整连接字符串**，Doris 变量的值是**密码**。在「使用环境变量」中只填变量名。用 Windows PowerShell 5.1 时，在仓库根目录的同一个窗口中依次运行下面的命令。提示输入时填写实际值，示例仅说明格式。已有 Web 进程需先按 `Ctrl+C` 停止，再从设置了变量的窗口启动。只用一种源时可以跳过另一条。
+
+| 变量名 | 输入格式 |
+| --- | --- |
+| `MES_ORACLE_CONN` | `User Id=mes_ro;Password=<password>;Data Source=oracle.example.com:1521/ORCLPDB1;` |
+| `WMS_MYSQL_CONN` | `Server=mysql.example.com;Port=3306;Database=wms;User ID=wms_ro;Password=<password>;` |
+| `DORIS_PASSWORD` | 只输入 Doris 账户密码 |
+
+```powershell
+$env:MES_ORACLE_CONN = (Get-Credential -UserName 'MES_ORACLE_CONN' -Message 'Paste the full Oracle connection string into the password field').GetNetworkCredential().Password
+$env:WMS_MYSQL_CONN = (Get-Credential -UserName 'WMS_MYSQL_CONN' -Message 'Paste the full MySQL connection string into the password field').GetNetworkCredential().Password
+$env:DORIS_PASSWORD = (Get-Credential -UserName 'DORIS_PASSWORD' -Message 'Enter the Doris password').GetNetworkCredential().Password
+dotnet run --project src/LetheWake.Host.Web -c Release --no-build -- --config "$PWD/configs/local.demo.json" --urls http://127.0.0.1:5080
+```
+
+这些变量只对当前 PowerShell 及之后从它启动的子进程生效。其他终端、Windows 服务及 Linux 守护进程需要单独配置并重启。Linux 环境文件见[部署说明](#deployment)。Doris 的查询与 HTTP 地址仍需单独填写。不要把真实连接串或密码贴进工单、截图或仓库。
+
+### Oracle 端如何配合
+
+请 DBA 确认数据库服务名、监听地址、端口、schema 和表名，并允许 Web 或同步服务所在主机连接。下例假设专用账户 `MES_RO` 已存在，由具备相应授权的 DBA 在正确的 PDB 中执行。按真实对象替换名称。
+
+```sql
+GRANT CREATE SESSION TO MES_RO;
+GRANT SELECT ON MES.WORK_ORDER TO MES_RO;
+```
+
+- **普通全量和时间增量**。默认 `UpdateTime` 无需创建物化视图日志。确认 `MES.WORK_ORDER` 有稳定主键 `ORDER_ID`、不可变分区时间 `CREATE_TIME` 和每次修改都会更新的 `UPDATE_TIME`。示例还读取 `PRODUCT_ID`、`LINE_ID`、`QTY`、`STATUS`。列名按实际大小写填写。用同步账户验证表结构、主键元数据和样本可读。按实际负载评估更新时间列索引。
+- **可选的 OracleMlog**。需要捕获物理删除时，先由 DBA 检查现有物化视图日志及其使用者。按后文的 [Oracle 日志设置](#oracle-mlog) 核对主键、序列和额外分区列，在管道指定真实日志表名。跨 schema 时还需授予同步账户对该日志表的读取权限。保持自动清理关闭，不要给普通时间增量账户授予删除权限。详见 [Oracle 日志文档](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/CREATE-MATERIALIZED-VIEW-LOG.html)。
+
+### MySQL 端如何配合
+
+请 DBA 确认端口和库名，为实际同步主机准备专用账户。下例假设账户已存在，`sync-host.example.com` 代表 MySQL 中登记的客户端主机部分。请使用实际的账户和主机组合。
+
+```sql
+GRANT SELECT ON `wms`.`inventory_log` TO 'wms_ro'@'sync-host.example.com';
+```
+
+- 以同步账户确认 `wms.inventory_log` 可读、列与主键元数据可见。示例列为 `id`、`create_time`、`update_time`、`warehouse_id`、`sku_code`、`delta_qty`。`id` 为主键，`create_time` 保持不变，业务写入方负责每次更新 `update_time`。
+- 当前 MySQL 使用时间增量，无需开启 binlog 或授予复制权限。示例回溯 120 秒。根据事务延迟调整 `LookbackSeconds`，统一时区并检查时间精度。物理删除或未更新时间的修改依靠按日巡检发现。参见 [MySQL 授权文档](https://dev.mysql.com/doc/refman/8.4/en/grant.html)。
+
+两种源都建议先用测试表做全量，再修改一行并更新时间，执行一次增量，在 Doris 对照该行。最后运行只读巡检，确认没有遗漏。若使用自己的表，先修改表名、列映射、校验列、目标表及下游配置，详见[同步自己的表](#sync-table)。
+
 <a name="plugins"></a>
 
 ## 如何开发自己的插件
@@ -178,6 +261,8 @@ dotnet test tests/LetheWake.Tests -c Release --no-build --filter "FullyQualified
 6. 从页脚打开 [SVG 视觉元素库](http://127.0.0.1:5080/visuals.html)，按用途查找和下载控制台使用的图标。图标、链路和分区图分别见 [symbols.svg](src/LetheWake.Host.Web/wwwroot/symbols.svg)、[visuals.js](src/LetheWake.Host.Web/wwwroot/visuals.js) 和 [visuals.css](src/LetheWake.Host.Web/wwwroot/visuals.css)。
 
 控制台支持中文和英文，可以切换浅色和深色主题。页面资源随程序一起提供。**打开总览和查看管道列表不需要连接业务库。** 连接检测、读取表结构和样本、预览宽表结果以及执行同步时，程序会访问对应的数据库。
+
+<a name="sync-table"></a>
 
 ## 如何把自己的表同步到 Doris
 
@@ -376,6 +461,8 @@ lethewake daemon --config "$CFG" --table "$TABLE" --interval-seconds 60 --inspec
 | `FromSequence` | Oracle 日志增量。`InitialSequence` 是已处理的最后序号，从其后开始读取。 |
 
 </details>
+
+<a name="oracle-mlog"></a>
 
 <details>
 <summary>Oracle 变更日志与删除处理</summary>

@@ -60,7 +60,9 @@ public static partial class Messages
             : "Inspect pending operations: pending --config <path> [--table <pipeline>]\nOnly after verifying the entire script was applied: confirm-script --config <path> --table <pipeline> --operation <id> --mapping <hash> --confirm-applied");
         catalog.Add("host.reviewRejected", zh ? "核实请求未生效。{0}" : "Review not recorded. {0}");
         catalog.Add("host.reviewed", zh ? "[{0}] 已登记操作 {1} 的人工核实结果，没有重放脚本。" : "[{0}] Manual confirmation recorded for {1}. The script was not replayed.");
-        catalog.Add("host.conflict", zh ? "磁盘上的配置已更改。请重新加载 Web 服务后再编辑。" : "The file changed on disk. Reload the Web service before editing.");
+        catalog.Add("error.config_disk_changed", zh
+            ? "磁盘上的配置文件已更改，本次修改未保存。请重启 Web 服务，重新打开配置后再编辑。"
+            : "The configuration file changed on disk. Your changes were not saved. Restart the Web service and reopen the configuration before editing.");
         catalog.Add("host.stalled", zh ? "管道 {0} 在 {1} 阶段已 {2} 秒无进展，主进程心跳正常。" : "Pipeline {0} has not advanced at stage {1} for {2} seconds. The daemon is alive.");
         catalog.Add("host.rejected", zh ? "配置校验失败，守护进程仍使用版本 {0}。" : "Configuration was rejected. The daemon is still using version {0}.");
         catalog.Add("host.restart", zh ? "当前版本 {0}，切换到 {1} 需要重启守护进程。" : "Restart the daemon to apply {1}. The active version is {0}.");

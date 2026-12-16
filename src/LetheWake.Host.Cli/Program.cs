@@ -68,6 +68,15 @@ internal static partial class Program
         lang = Messages.Resolve(cliLang, config.Language);
 
         using var cts = new CancellationTokenSource();
+        if (command == "daemon" && HasFlag(args, "--parent-stdin"))
+        {
+            // EOF also stops a managed daemon if its Web host exits unexpectedly.
+            _ = Task.Run(async () =>
+            {
+                try { await Console.In.ReadLineAsync(cts.Token); }
+                finally { if (!cts.IsCancellationRequested) await cts.CancelAsync(); }
+            });
+        }
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
@@ -515,6 +524,10 @@ internal static partial class Program
 
         var nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
         using var pumpStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var heartbeatPath = HeartbeatFileStore.ResolveHeartbeatPath(configuration.Active.Config);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(heartbeatPath))!);
+        using var owner = new FileStream(heartbeatPath + ".daemon.lock", FileMode.OpenOrCreate,
+            FileAccess.Write, FileShare.None);
         var pump = progress.PumpAsync(heartbeatStore, logger, pumpStop.Token);
         string? fault = null;
         try

@@ -3,6 +3,8 @@ namespace LetheWake.Core.Translation;
 /// <summary>All state statements use fixed internal identifiers and bound values.</summary>
 public static class SqliteSqlWriter
 {
+    public const string BusyTimeout = "PRAGMA busy_timeout = 60000;";
+
     public const string Schema = """
             CREATE TABLE IF NOT EXISTS sync_watermarks (
                 project_name       TEXT NOT NULL,

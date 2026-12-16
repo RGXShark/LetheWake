@@ -153,12 +153,17 @@ function connectivity() {
   }[status.status];
   const daemon = daemonKey === 'missing' ? flow('noHeart') : daemonKey ? t('web.daemon.' + daemonKey) : tr('untested');
   const connection = (name, kind, check, source = false) => {
-    const detail = check ? (check.ok ? `${check.elapsedMs} ms` : check.message) : tr('unchecked');
+    const missing = check?.message?.startsWith('missing_secret_env') && state.messages['web.database.title'];
+    const detail = missing ? t('web.database.missing_secret_env') :
+      check ? (check.ok ? `${check.elapsedMs} ms` : state.messages['web.workspace.'+check.message] || state.messages['web.database.'+check.message] || explainFailure(check.message)) : tr('unchecked');
     const className = !check ? 'idle' : check.ok ? 'ok' : 'fail';
-    const tag = source ? 'button' : 'div';
-    return `<${tag} class="connection ${className}" ${source ? `data-source="${esc(name)}" title="${esc(tr('sourceHint', name))}"` : ''}>
+    const tag = source || missing ? 'button' : 'div';
+    const command = missing ? `data-db-name="${esc(name)}" data-db-role="${source ? 'source' : 'sink'}"`
+      : source ? `data-source="${esc(name)}" title="${esc(tr('sourceHint', name))}"` : '';
+    return `<${tag} class="connection ${className}" ${command}>
       <span>${icon('status-' + className, 15)} ${esc(name)} ${source ? icon('external', 13) : ''}</span>
-      <span class="small">${esc(kind)} · ${esc(detail)}</span></${tag}>`;
+      <span class="small">${esc(kind)} · ${esc(detail)}</span>
+      ${missing ? `<span class="text-link">${esc(t('web.database.edit'))}${icon('arrow-right', 14)}</span>` : ''}</${tag}>`;
   };
   const db = cfg?.doris;
   const ov = state.overview;

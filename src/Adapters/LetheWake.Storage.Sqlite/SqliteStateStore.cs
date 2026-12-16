@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,8 +11,12 @@ namespace LetheWake.Storage.Sqlite;
 
 public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> s_writeGates = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private readonly string _connectionString;
     private readonly string _lockDirectory;
+    private readonly SemaphoreSlim _writeGate;
 
     public SqliteStateStore(string databasePath)
     {
@@ -23,12 +28,45 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         }
 
         _lockDirectory = Path.Combine(directory ?? Path.GetTempPath(), ".lethewake.locks");
+        _writeGate = s_writeGates.GetOrAdd(fullPath, static _ => new SemaphoreSlim(1, 1));
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = fullPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Private
+            Cache = SqliteCacheMode.Private,
+            Pooling = false,
+            DefaultTimeout = 60
         }.ToString();
+    }
+
+    private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken ct)
+    {
+        var conn = new SqliteConnection(_connectionString);
+        try
+        {
+            await conn.OpenAsync(ct);
+            await using var pragma = new SqliteCommand(SqliteSqlWriter.BusyTimeout, conn);
+            await pragma.ExecuteNonQueryAsync(ct);
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task WithWriteGateAsync(Func<Task> action, CancellationToken ct)
+    {
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
     }
 
     public ValueTask<IAsyncDisposable?> TryAcquireTableLockAsync(
@@ -61,19 +99,18 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         }
     }
 
-    public async Task InitializeAsync(CancellationToken ct)
+    public Task InitializeAsync(CancellationToken ct) => WithWriteGateAsync(async () =>
     {
         const string ddl = SqliteSqlWriter.Schema + SqliteSqlWriter.RecoverySchema;
 
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        using var tx = conn.BeginTransaction();
+        await using var conn = await OpenConnectionAsync(ct);
+        using var tx = conn.BeginTransaction(deferred: false);
         await using var cmd = new SqliteCommand(ddl, conn, tx);
         await cmd.ExecuteNonQueryAsync(ct);
 
         await EnsureSchemaFingerprintColumnAsync(conn, tx, ct);
         tx.Commit();
-    }
+    }, ct);
 
     public async Task<SyncWatermark?> GetWatermarkAsync(string projectName, string tableName, CancellationToken ct)
     {
@@ -85,8 +122,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
     {
         const string sql = SqliteSqlWriter.ReadLegacy;
 
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(sql, conn);
         cmd.Parameters.AddWithValue("$project", projectName);
         cmd.Parameters.AddWithValue("$table", tableName);
@@ -109,8 +145,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         const string sql = SqliteSqlWriter.ReadLegacyList;
 
         var list = new List<StoredWatermarkEntry>();
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(sql, conn);
         cmd.Parameters.AddWithValue("$project", projectName);
 
@@ -144,8 +179,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         var sql = string.IsNullOrWhiteSpace(tableName) ? SqliteSqlWriter.SyncHistory : SqliteSqlWriter.SyncHistoryAlternative;
 
         var list = new List<SyncRunReport>();
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(sql, conn);
         if (!string.IsNullOrWhiteSpace(tableName))
         {
@@ -185,8 +219,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         var sql = string.IsNullOrWhiteSpace(tableName) ? SqliteSqlWriter.InspectionHistory : SqliteSqlWriter.InspectionHistoryAlternative;
 
         var list = new List<InspectionReport>();
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(sql, conn);
         if (!string.IsNullOrWhiteSpace(tableName))
         {
@@ -224,32 +257,32 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         List<DateOnly>? VerifiedPartitions = null,
         bool IsCold = false);
 
-    public async Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct)
-    {
-        const string sql = SqliteSqlWriter.WriteLegacy;
+    public Task SaveWatermarkAsync(string projectName, string tableName, SyncWatermark watermark, CancellationToken ct) =>
+        WithWriteGateAsync(async () =>
+        {
+            const string sql = SqliteSqlWriter.WriteLegacy;
 
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        await using var cmd = new SqliteCommand(sql, conn);
-        cmd.Parameters.AddWithValue("$project", projectName);
-        cmd.Parameters.AddWithValue("$table", tableName);
-        cmd.Parameters.AddWithValue("$lastUpdate", watermark.LastUpdateTime?.ToString("O") ?? (object)DBNull.Value);
-        cmd.Parameters.AddWithValue("$lastSeq", watermark.LastSequence ?? (object)DBNull.Value);
-        cmd.Parameters.AddWithValue("$updatedAt", watermark.UpdatedAtUtc.ToString("O"));
-        cmd.Parameters.AddWithValue("$fingerprint", watermark.SchemaFingerprint ?? (object)DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            await using var conn = await OpenConnectionAsync(ct);
+            using var tx = conn.BeginTransaction(deferred: false);
+            await using var cmd = new SqliteCommand(sql, conn, tx);
+            cmd.Parameters.AddWithValue("$project", projectName);
+            cmd.Parameters.AddWithValue("$table", tableName);
+            cmd.Parameters.AddWithValue("$lastUpdate", watermark.LastUpdateTime?.ToString("O") ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$lastSeq", watermark.LastSequence ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$updatedAt", watermark.UpdatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("$fingerprint", watermark.SchemaFingerprint ?? (object)DBNull.Value);
+            await cmd.ExecuteNonQueryAsync(ct);
+            tx.Commit();
+        }, ct);
 
-    public async Task SaveSyncReportAsync(SyncRunReport report, CancellationToken ct)
-    {
-
-
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        using var tx = conn.BeginTransaction();
-        await WriteReportAsync(conn, tx, report, ct);
-        tx.Commit();
-    }
+    public Task SaveSyncReportAsync(SyncRunReport report, CancellationToken ct) =>
+        WithWriteGateAsync(async () =>
+        {
+            await using var conn = await OpenConnectionAsync(ct);
+            using var tx = conn.BeginTransaction(deferred: false);
+            await WriteReportAsync(conn, tx, report, ct);
+            tx.Commit();
+        }, ct);
 
     private static async Task WriteReportAsync(SqliteConnection conn, SqliteTransaction? tx, SyncRunReport report, CancellationToken ct)
     {
@@ -270,50 +303,54 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task SaveInspectionReportAsync(InspectionReport report, CancellationToken ct)
-    {
-        const string sql = SqliteSqlWriter.WriteInspection;
-
-        var detailsJson = JsonSerializer.Serialize(new
+    public Task SaveInspectionReportAsync(InspectionReport report, CancellationToken ct) =>
+        WithWriteGateAsync(async () =>
         {
-            report.Mismatches,
-            report.HealedPartitions,
-            report.Skipped,
-            report.VerifiedPartitions,
-            report.IsCold
-        });
+            const string sql = SqliteSqlWriter.WriteInspection;
 
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        await using var cmd = new SqliteCommand(sql, conn);
-        cmd.Parameters.AddWithValue("$table", report.TableName);
-        cmd.Parameters.AddWithValue("$fromDay", report.FromDay.ToString("yyyy-MM-dd"));
-        cmd.Parameters.AddWithValue("$toDay", report.ToDay.ToString("yyyy-MM-dd"));
-        cmd.Parameters.AddWithValue("$checkedAt", report.CheckedAtUtc.ToString("O"));
-        cmd.Parameters.AddWithValue("$mismatches", report.Mismatches.Count);
-        cmd.Parameters.AddWithValue("$healed", report.HealedPartitions.Count);
-        cmd.Parameters.AddWithValue("$details", detailsJson);
-        cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
-        cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+            var detailsJson = JsonSerializer.Serialize(new
+            {
+                report.Mismatches,
+                report.HealedPartitions,
+                report.Skipped,
+                report.VerifiedPartitions,
+                report.IsCold
+            });
 
-    public async Task SaveWideTableReportAsync(WideTableRunReport report, CancellationToken ct)
-    {
-        const string sql = SqliteSqlWriter.WriteWideReport;
+            await using var conn = await OpenConnectionAsync(ct);
+            using var tx = conn.BeginTransaction(deferred: false);
+            await using var cmd = new SqliteCommand(sql, conn, tx);
+            cmd.Parameters.AddWithValue("$table", report.TableName);
+            cmd.Parameters.AddWithValue("$fromDay", report.FromDay.ToString("yyyy-MM-dd"));
+            cmd.Parameters.AddWithValue("$toDay", report.ToDay.ToString("yyyy-MM-dd"));
+            cmd.Parameters.AddWithValue("$checkedAt", report.CheckedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("$mismatches", report.Mismatches.Count);
+            cmd.Parameters.AddWithValue("$healed", report.HealedPartitions.Count);
+            cmd.Parameters.AddWithValue("$details", detailsJson);
+            cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
+            cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
+            await cmd.ExecuteNonQueryAsync(ct);
+            tx.Commit();
+        }, ct);
 
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
-        await using var cmd = new SqliteCommand(sql, conn);
-        cmd.Parameters.AddWithValue("$name", report.WideTableName);
-        cmd.Parameters.AddWithValue("$action", report.Action);
-        cmd.Parameters.AddWithValue("$start", report.StartedAtUtc.ToString("O"));
-        cmd.Parameters.AddWithValue("$finish", report.FinishedAtUtc.ToString("O"));
-        cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
-        cmd.Parameters.AddWithValue("$msg", report.Message ?? (object)DBNull.Value);
-        cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
+    public Task SaveWideTableReportAsync(WideTableRunReport report, CancellationToken ct) =>
+        WithWriteGateAsync(async () =>
+        {
+            const string sql = SqliteSqlWriter.WriteWideReport;
+
+            await using var conn = await OpenConnectionAsync(ct);
+            using var tx = conn.BeginTransaction(deferred: false);
+            await using var cmd = new SqliteCommand(sql, conn, tx);
+            cmd.Parameters.AddWithValue("$name", report.WideTableName);
+            cmd.Parameters.AddWithValue("$action", report.Action);
+            cmd.Parameters.AddWithValue("$start", report.StartedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("$finish", report.FinishedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("$ok", report.Succeeded ? 1 : 0);
+            cmd.Parameters.AddWithValue("$msg", report.Message ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("$err", report.ErrorMessage ?? (object)DBNull.Value);
+            await cmd.ExecuteNonQueryAsync(ct);
+            tx.Commit();
+        }, ct);
 
     public async Task<IReadOnlyList<WideTableRunReport>> GetRecentWideTableReportsAsync(
         string? wideTableName,
@@ -325,8 +362,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         var sql = hasFilter ? SqliteSqlWriter.WideHistory : SqliteSqlWriter.WideHistoryAlternative;
 
         var results = new List<WideTableRunReport>();
-        await using var conn = new SqliteConnection(_connectionString);
-        await conn.OpenAsync(ct);
+        await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = new SqliteCommand(sql, conn);
         if (hasFilter)
         {

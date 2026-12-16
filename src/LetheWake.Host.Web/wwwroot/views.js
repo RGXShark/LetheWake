@@ -164,7 +164,7 @@ function listHeader(page, filtered) {
     home && filtered.some((row) => row.latestSync)
       ? tr('writeSummary', filtered.length, fmtNumber(loaded))
       : tr(wide ? 'wideCount' : 'pipelineCount', filtered.length);
-  const add = wide && !canUseWide() ? '' : `<button type="button" class="btn ${home ? 'ghost sm' : 'primary'}" id="${wide ? 'btn-add-wide' : 'btn-add-table'}" data-action="add">${icon('plus', 16)}${tr(wide ? 'addWide' : 'add')}</button>`;
+  const add = state.overview?.workspace?.demo || (wide && !canUseWide()) ? '' : `<button type="button" class="btn ${home ? 'ghost sm' : 'primary'}" id="${wide ? 'btn-add-wide' : 'btn-add-table'}" data-action="add">${icon('plus', 16)}${tr(wide ? 'addWide' : 'add')}</button>`;
   const title = `<div class="cap"><h2>${tr(wide ? 'wide' : 'table')}</h2><span class="small" id="list-count">${meta}</span></div>`;
   if (home)
     return (
