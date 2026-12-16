@@ -1,6 +1,6 @@
 # 连接配置与项目运维
 
-[English](CONNECTIONS.md) · **简体中文** · [数据库准备和授权](../README.zh-CN.md#connections)
+[English](CONNECTIONS.md) · **简体中文** · [数据库连接配置](configuration/connections.zh-CN.md)
 
 ## 启动与目录
 

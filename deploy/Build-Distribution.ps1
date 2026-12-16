@@ -55,19 +55,21 @@ foreach ($rid in $Platforms) {
     }
     Copy-Item -LiteralPath "$repo/README.md","$repo/README.zh-CN.md","$repo/LICENSE","$repo/deploy/START.md" -Destination $dist
     Copy-Item -LiteralPath "$repo/deploy/UPGRADE.md","$repo/deploy/START.md" -Destination "$dist/deploy"
-    Copy-Item -LiteralPath "$repo/docs/CONNECTIONS.md","$repo/docs/CONNECTIONS.zh-CN.md" -Destination "$dist/docs"
+    Copy-Item -LiteralPath "$repo/docs/CONNECTIONS.md","$repo/docs/CONNECTIONS.zh-CN.md","$repo/docs/wordmark.svg" -Destination "$dist/docs"
+    foreach ($section in 'screenshots','plugins','configuration','databases','development','getting-started','operations','reference') {
+        Copy-Item -LiteralPath "$repo/docs/$section" -Recurse -Destination "$dist/docs" -Force
+    }
     $startGuide = Join-Path $dist 'START.md'
     $guide = [IO.File]::ReadAllText($startGuide).Replace('(../README', '(README').Replace('(UPGRADE.md)', '(deploy/UPGRADE.md)')
     [IO.File]::WriteAllText($startGuide, $guide)
-    # Repository-only source links in the bundled README should still open from a ZIP.
-    foreach ($doc in @('README.md','README.zh-CN.md')) {
-        $file = Join-Path $dist $doc
+    # Keep guides local in both archives, linking source-only files to GitHub.
+    $guides = @("$dist/README.md","$dist/README.zh-CN.md") + (Get-ChildItem "$dist/docs" -Filter '*.md' -Recurse -File).FullName
+    foreach ($file in $guides) {
         $readme = [IO.File]::ReadAllText($file)
-        $readme = $readme -replace '\]\(((?:src|samples|sdk|tests)/(?:[^)]*/)?)\)','](https://github.com/RGXShark/LetheWake/tree/main/$1)'
-        $readme = $readme -replace '\]\(((?:src|samples|sdk|tests)/[^)]+|global\.json|deploy/(?!UPGRADE\.md|START\.md)[^)]+)\)','](https://github.com/RGXShark/LetheWake/blob/main/$1)'
+        $readme = $readme -replace '\]\((?:\.\./)*((?:src|samples|sdk|tests)/(?:[^)]*/)?)\)','](https://github.com/RGXShark/LetheWake/tree/main/$1)'
+        $readme = $readme -replace '\]\((?:\.\./)*((?:src|samples|sdk|tests)/[^)]+|global\.json|deploy/(?!UPGRADE\.md|START\.md)[^)]+)\)','](https://github.com/RGXShark/LetheWake/blob/main/$1)'
         [IO.File]::WriteAllText($file, $readme)
     }
-    Copy-Item -LiteralPath "$repo/docs/screenshots","$repo/docs/plugins" -Recurse -Destination "$dist/docs" -Force
     Copy-Item -LiteralPath "$repo/src/LetheWake.Host.Web/wwwroot" -Recurse -Destination "$dist/web" -Force
     if ($rid -eq 'win-x64') {
         Copy-Item -LiteralPath "$repo/deploy/Start-LetheWake.cmd" -Destination $dist

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 173 20" width="346" height="40">
+  <title>LetheWake</title>
+  <style>svg{color:#102f38}@media(prefers-color-scheme:dark){svg{color:#eff6f6}}</style>
+  <path fill="none" stroke="currentColor" stroke-width="2.8" stroke-linejoin="bevel" d="M2 1v14l3 3h12 M19 2h16M33 10H20v5l3 3h12 M37 2h17m-8.5 0v17 M57 1v18m0-9h14m0-9v18 M75 2h16M89 10H76v5l3 3h12 M94 1v14l3 3h5l3-3V6v9l3 3h5l3-3V1 M119 19l7-17h3l7 17 M140 1v18m0-9h6l8-9m-8 9 8 9 M156 2h16m-2 8h-13v5l3 3h12"/>
+</svg>

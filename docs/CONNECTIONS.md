@@ -1,6 +1,6 @@
 # Connections and project operations
 
-**English** · [简体中文](CONNECTIONS.zh-CN.md) · [Database setup and grants](../README.md#connections)
+**English** · [简体中文](CONNECTIONS.zh-CN.md) · [Database connection setup](configuration/connections.md)
 
 ## Launch and project layout
 
