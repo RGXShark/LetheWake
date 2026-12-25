@@ -1,5 +1,5 @@
 import { api, confirmAction, esc, flow, explainFailure, fmtDuration, fmtNumber, fmtTime, same, state, t, toast } from './ui.js';
-import { awaitingRefresh, coveredByNewer, downstream, inspectionKind, needsFull, taskCovers } from './model.js';
+import { awaitingRefresh, batchSummary, coveredByNewer, downstream, inspectionKind, needsFull, taskCovers } from './model.js';
 import { icon } from './visuals.js';
 import { actionReason, wideReason, available, localized, pluginText, v2 } from './plugins.js';
 
@@ -51,10 +51,19 @@ function syncFacts(row) {
   });
   const pending = row.pending || [];
   const batches = row.openBatches || [];
+  const summary = batchSummary(batches, pending, row.recoverySummary);
   const notices = [];
   if (row.planValid === false) notices.push(t('web.host.invalid'));
   const refreshing = awaitingRefresh(row) && row.latestSync?.succeeded !== false;
-  if (!refreshing && (pending.length || batches.length)) notices.push(t('web.host.pending', pending.length + batches.length));
+  // Verified batches are progress waiting for commit, not work waiting for a check.
+  // Pending operations are a separately named count and never join pending-review batches.
+  if (summary.pendingReviewCount) {
+    notices.push(summary.unknownCount === null || summary.unknownCount === undefined
+      ? t('web.recovery.legacy.pending', fmtNumber(summary.pendingReviewCount))
+      : t('web.recovery.summary.pendingWithUnknown', fmtNumber(summary.pendingReviewCount), fmtNumber(summary.unknownCount)));
+  }
+  if (summary.pendingOperationCount)
+    notices.push(t('web.recovery.summary.operationsBadge', fmtNumber(summary.pendingOperationCount)));
   if (pending.some((p) => p.state === 'Manual')) notices.push(t('web.host.manual'));
   if (row.recoveryAvailable === false) notices.push(pluginText('unavailable'));
   if (v2() && row.readOnly) notices.push(pluginText('readonly'));
@@ -83,11 +92,76 @@ function syncFacts(row) {
     (row.transforms?.length ? '<p class="dt-note">' + esc(pluginText('transforms')) + ' · ' +
       esc(transformNames.join(' → ')) + '</p>' : '') +
     (notices.length ? `<p class="dt-error">${esc(notices.join(' · '))}</p>` : '') +
-    batches.slice(0, 8).map(b => `<p class="dt-note mono">${esc(t('host.batch', b.label, b.stage, b.expectedRows, b.loadedRows ?? '?', b.state ?? '?'))}</p>`).join('') +
+    batchSummaryMarkup(row.name, summary, batches) +
     scripts
   );
 }
 
+// The table payload's summary is the evidence classification from the server, never a
+// local ledger-stage recount. The old server (no recoverySummary) keeps the legacy wording.
+function batchSummaryMarkup(name, summary, batches) {
+  if (!summary.totalCount && !summary.pendingOperationCount) return '';
+  const evidence = typeof summary.evidenceStateVersion === 'string' && summary.evidenceStateVersion.length > 0;
+  const link = `<p class="dt-note"><a class="text-link" href="#table/${encodeURIComponent(name)}/recovery">${esc(t('web.recovery.openPanel'))}${icon('arrow-right', 14)}</a></p>`;
+  if (evidence) {
+    const verifiedCount = summary.verifiedCount ?? 0;
+    const pendingCount = summary.pendingReviewCount ?? 0;
+    const knownRows = summary.verifiedRows === null || summary.verifiedRows === undefined
+      ? t('web.recovery.verifiedRowsAtLeast', fmtNumber(summary.verifiedRowsKnown))
+      : fmtNumber(summary.verifiedRows);
+    let headline;
+    if (pendingCount) {
+      headline = verifiedCount
+        ? summary.verifiedRows !== null && summary.verifiedRows !== undefined
+          ? t('web.recovery.summary.pendingVerifiedRowsBadge', fmtNumber(pendingCount), fmtNumber(verifiedCount), fmtNumber(summary.verifiedRows))
+          : t('web.recovery.summary.pendingVerifiedBadge', fmtNumber(pendingCount), fmtNumber(verifiedCount))
+        : t('web.recovery.summary.pendingOnlyBadge', fmtNumber(pendingCount));
+    } else if (verifiedCount) {
+      headline = summary.verifiedRows !== null && summary.verifiedRows !== undefined
+        ? t('web.recovery.summary.verifiedRowsBadge', fmtNumber(verifiedCount), fmtNumber(summary.verifiedRows))
+        : summary.verifiedRowsUnknownCount > 0
+          ? t('web.recovery.summary.verifiedRowsBadgeAtLeast', fmtNumber(verifiedCount), fmtNumber(summary.verifiedRowsKnown))
+          : t('web.recovery.summary.verifiedRowsBadgeUnknown', fmtNumber(verifiedCount));
+    } else {
+      headline = t('web.recovery.summary.operationsBadge', fmtNumber(summary.pendingOperationCount));
+    }
+    const lines = [`<p class="dt-note rp-legacy-headline">${icon('status-ok', 15)}<span>${esc(headline)}</span></p>`];
+    if (verifiedCount)
+      lines.push(`<p class="dt-note rp-legacy-verified">${esc(t('web.recovery.legacy.verified', fmtNumber(verifiedCount), knownRows))}</p>`);
+    if (summary.unknownCount !== null && summary.unknownCount !== undefined)
+      lines.push(`<p class="dt-note">${esc(t('web.recovery.summary.unknownCount', fmtNumber(summary.unknownCount)))}</p>`);
+    if (summary.conflictCount)
+      lines.push(`<p class="dt-note">${esc(t('web.recovery.summary.conflictCount', fmtNumber(summary.conflictCount)))}</p>`);
+    if (summary.failedCount)
+      lines.push(`<p class="dt-note">${esc(t('web.recovery.summary.failedCount', fmtNumber(summary.failedCount)))}</p>`);
+    // Archived is the local ledger stage. It is shown only when evidence and ledger differ.
+    if (verifiedCount > (summary.archivedCount ?? 0))
+      lines.push(`<p class="dt-note rp-legacy-archived">${esc(t('web.recovery.legacy.archived', fmtNumber(verifiedCount - (summary.archivedCount ?? 0))))}</p>`);
+    if (summary.pendingOperationCount)
+      lines.push(`<p class="dt-note rp-legacy-operations">${esc(t('web.recovery.legacy.operations', fmtNumber(summary.pendingOperationCount)))}</p>`);
+    return `<div class="rp-legacy-summary">${lines.join('')}${link}</div>`;
+  }
+  // Legacy servers without recoverySummary expose only the local ledger stage.
+  const verified = summary.verifiedCount
+    ? `<p class="dt-note rp-legacy-verified">${icon('status-ok', 15)}<span>${esc(t('web.recovery.legacy.verified',
+      fmtNumber(summary.verifiedCount),
+      summary.verifiedRows === null
+        ? t('web.recovery.verifiedRowsAtLeast', fmtNumber(summary.verifiedRowsKnown))
+        : fmtNumber(summary.verifiedRows)))}</span></p>`
+    : '';
+  const unresolved = (Array.isArray(batches) ? batches : []).filter((b) => String(b?.stage ?? '').toLowerCase() !== 'verified');
+  const pending = unresolved.length
+    ? `<p class="dt-note rp-legacy-pending">${esc(t('web.recovery.legacy.pending', fmtNumber(summary.unresolvedCount)))}</p>` +
+      unresolved
+        .map((b) => `<p class="dt-note mono rp-legacy-batch">${esc(t('host.batch', b.label, b.stage, b.expectedRows, b.loadedRows ?? '?', b.state ?? '?'))}</p>`)
+        .join('')
+    : '';
+  const extra = summary.pendingOperationCount
+    ? `<p class="dt-note rp-legacy-operations">${esc(t('web.recovery.legacy.operations', fmtNumber(summary.pendingOperationCount)))}</p>`
+    : '';
+  return `<div class="rp-legacy-summary">${verified}${pending}${extra}
+    <p class="dt-note"><a class="text-link" href="#table/${encodeURIComponent(name)}/recovery">${esc(t('web.recovery.openPanel'))}${icon('arrow-right', 14)}</a></p></div>`;
+}
 async function reviewScript(view, id) {
   const row = view.row;
   const item = row.pending?.find((p) => p.id === id && p.kind === 'Script' && p.state === 'Manual');
@@ -184,7 +258,8 @@ function history(kind, row, runs) {
             <td class="dt-loaded" data-label="${label('loaded')}">${count(run.rowsLoaded)}</td>`
           }
           <td class="dt-time" data-label="${label('elapsed')}">${esc(fmtDuration(run.startedAtUtc, run.finishedAtUtc))}</td>
-          <td class="dt-note${run.errorMessage ? ' dt-error' : ''}">${value(note)}</td>
+          <td class="dt-note${run.errorMessage ? ' dt-error' : ''}">${value(note)}${!wide && run.verification?.state ?
+            '<div class="small">' + esc(t('web.audit.' + run.verification.state)) + '</div>' : ''}</td>
         </tr>`;
         })
         .join('')}</tbody>
@@ -419,6 +494,10 @@ function createView(body, kind, row, tab) {
     feedback: body.querySelector('.dt-feedback'),
     lastHtml: '',
     pending: null,
+    // W3 feature tabs (mapping / recovery) are mounted once into their own container.
+    // Ordinary polling refreshes must not recreate them and discard an operator's draft.
+    module: null,
+    moduleStage: 'idle',
   };
   body.onclick = (e) => {
     const button = e.target.closest('button');
@@ -434,7 +513,24 @@ function createView(body, kind, row, tab) {
           await api('/api/tables/'+encodeURIComponent(view.name)+'/create-target',{method:'POST',
             headers:{'X-LetheWake-Editor':'1'},body:JSON.stringify({token,confirmed:true})});
           toast(t('web.workspace.created'),'ok');
-        } catch (e) { toast(state.messages['web.workspace.'+e.message] || state.messages['web.database.'+e.message] || explainFailure(e.message),'error'); }
+        } catch (e) {
+          const failure = e.data?.failure ?? e.data;
+          const code = e.data?.code ?? e.message;
+          const reason = (failure?.reasonKey && state.messages[failure.reasonKey]) ||
+            state.messages['web.workspace.' + e.message] || state.messages['web.database.' + e.message] ||
+            explainFailure(e.message);
+          const next = failure?.nextStepKey && state.messages[failure.nextStepKey];
+          toast([reason, next].filter(Boolean).join(' '), 'error');
+          if (isActive(view) && [
+            'creation_token_expired', 'creation_token_invalid', 'creation_token_replayed',
+            'creation_target_mismatch', 'config_version_conflict',
+          ].includes(code)) {
+            // The approval is bound to the DDL/config snapshot and has a server-side lifetime.
+            // Fetch a fresh description so the operator has to confirm with a new token.
+            view.explicitRead = true;
+            void renderDetailTab(kind, view.row, tab, { force: true });
+          }
+        }
         finally { button.disabled=false; }
       });
     } else if (button.dataset.scriptId) {
@@ -508,15 +604,133 @@ function isActive(view) {
   );
 }
 
+function disposeView(view) {
+  view.pending?.abort();
+  try {
+    view.module?.dispose?.();
+  } catch {
+    // Cleanup of an optional module must never break navigation.
+  }
+  view.module = null;
+}
+
+// Only these tabs are owned by optional W3 packages. They are imported lazily so an
+// older host or a partial integration degrades to a message instead of a blank page.
+const moduleTabs = {
+  audit: {
+    load: () => import('./audit.js'),
+    render: 'renderAudit',
+    missing: 'web.audit.failed',
+    failed: 'web.audit.failed',
+  },
+  replica: {
+    load: () => import('./replica.js').catch(() => null),
+    render: 'renderReplicaPanel',
+    missing: 'web.replica.unavailable',
+    failed: 'web.replica.failed',
+  },
+  mapping: {
+    load: () => import('./mapping.js').catch(() => null),
+    render: 'renderMappingPanel',
+    missing: 'web.ui.mappingUnavailable',
+    failed: 'web.ui.mappingFailed',
+  },
+  recovery: {
+    load: () => import('./recovery.js').catch(() => null),
+    render: 'renderRecoveryPanel',
+    missing: 'web.ui.recoveryUnavailable',
+    failed: 'web.ui.recoveryFailed',
+  },
+};
+
+function takeCarry(projectName, tableName) {
+  const carry = state.w3Carry;
+  if (!carry?.context) return null;
+  const fresh = Date.now() - (carry.createdAt || 0) <= 10 * 60 * 1000;
+  const project = projectName || state.overview?.projectName || state.config?.projectName || '';
+  const sameProject = !project || !carry.context.projectName || same(project, carry.context.projectName);
+  if (!fresh || !sameProject || !same(carry.context.tableName, tableName)) return null;
+  state.w3Carry = null;
+  return carry.context;
+}
+
+async function mountModuleTab(view, row, tab) {
+  const spec = moduleTabs[tab];
+  view.moduleStage = 'loading';
+  view.requested = true;
+  view.content.setAttribute('aria-busy', 'true');
+  view.feedback.hidden = true;
+  view.content.innerHTML = `<div class="empty">${label('loading')}</div>`;
+  const mod = await spec.load();
+  // A late import must never paint over a new project, table, tab or language.
+  if (!isActive(view) || view.moduleStage !== 'loading') return;
+  const render = mod && mod[spec.render];
+  const unavailable = typeof render !== 'function';
+  try {
+    if (unavailable) throw new Error('module_unavailable');
+    const projectName = state.overview?.projectName || state.config?.projectName || '';
+    const carry = takeCarry(projectName, row.name);
+    const context = {
+      tableName: row.name,
+      projectName,
+      pipelineId: row.pipelineId ?? carry?.pipelineId ?? null,
+      mappingHash: row.mappingHash ?? carry?.mappingHash ?? null,
+      targetKey: carry?.targetKey ?? null,
+      configVersion: state.overview?.configVersion ?? state.config?.configVersion ?? null,
+      catalogVersion: state.catalog?.catalogVersion ?? null,
+      checkedAtUtc: carry?.checkedAtUtc ?? null,
+      traceId: carry?.traceId ?? null,
+      operation: carry?.operation ?? null,
+      origin: carry ? 'preflight' : null,
+    };
+    const options = { ...context, context: carry || null };
+    if (tab === 'mapping') {
+      // W3-05 mapping panel can ask for the recovery tab or the preflight drawer.
+      // Keep one implementation of preflight (app.js owns its callbacks) by forwarding it.
+      options.onJump = (section, info) => {
+        const name = info?.tableName || row.name;
+        if (!same(name, row.name)) return;
+        if (section === 'recovery') {
+          state.w3Carry = { context: { ...context, tableName: row.name, origin: 'mapping' }, createdAt: Date.now() };
+          window.location.hash = '#table/' + encodeURIComponent(row.name) + '/recovery';
+        } else if (section === 'preflight') {
+          window.dispatchEvent(new CustomEvent('open-w3-preflight', { detail: { tableName: row.name } }));
+        }
+      };
+      options.onNavigate = options.onJump;
+      options.onSaved = () => window.dispatchEvent(new Event('refresh-request'));
+    }
+    view.module = render(view.content, options);
+    view.moduleStage = 'mounted';
+    view.lastHtml = '';
+  } catch (error) {
+    if (!isActive(view) || view.moduleStage !== 'loading') return;
+    view.moduleStage = 'failed';
+    const message = unavailable ? t(spec.missing) : t(spec.failed);
+    view.content.innerHTML = `<div class="empty">${esc(message)}</div>`;
+    view.feedback.innerHTML = `${icon('alert', 16)}<span>${esc(message)}${unavailable ? '' : ' · ' + esc(error?.message || '')}</span>
+      <button type="button" class="btn sm" data-detail-refresh>${label('retry')}</button>`;
+    view.feedback.hidden = false;
+  } finally {
+    if (isActive(view)) view.content.removeAttribute('aria-busy');
+  }
+}
+
 export async function renderDetailTab(kind, row, tab, { force = false } = {}) {
   const body = document.getElementById('detail-body');
   if (!body) return;
   if (!current || !isActive(current) || !body.contains(current.content)) {
-    current?.pending?.abort();
+    if (current) disposeView(current);
     current = createView(body, kind, row, tab);
   }
   const view = current;
   view.row = row;
+  if (kind === 'table' && Object.hasOwn(moduleTabs, tab)) {
+    if (view.moduleStage === 'mounted' || view.moduleStage === 'loading') return;
+    if (view.moduleStage === 'failed' && !force) return;
+    await mountModuleTab(view, row, tab);
+    return;
+  }
   const historyTab = tab === 'runs' || tab === 'inspections';
   // History is cheap to poll. Only fetch live source rows, metadata and DDL on
   // entering their tab or on explicit refresh. A superseded response must not paint.

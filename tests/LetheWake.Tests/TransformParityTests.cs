@@ -457,7 +457,7 @@ public sealed class TransformParityTests
             Transforms = [fixture.Table.Transforms[0], Spec("filter", new { column = "AMOUNT", equals = 15 })]
         };
         var checkpoint = await fixture.Store.GetCheckpointAsync(fixture.Identity, default);
-        var blocked = await fixture.Engine.RunTableSyncAsync(fixture.Config, changed, SyncMode.Full, default);
+        var blocked = await fixture.Engine.RunTableSyncAsync(fixture.Config with { Tables = [changed] }, changed, SyncMode.Full, default);
         Assert.Equal("filter_target_requires_rebuild", blocked.ErrorMessage);
         Assert.Equal(0, blocked.BatchesSent);
         Assert.Equal(checkpoint, await fixture.Store.GetCheckpointAsync(fixture.Identity, default));

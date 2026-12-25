@@ -21,6 +21,8 @@ using LetheWake.Sources.Oracle;
 using LetheWake.Storage.Sqlite;
 #endif
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("LetheWake.Tests")]
+
 namespace LetheWake.Host.Cli;
 
 internal static partial class Program
@@ -67,6 +69,14 @@ internal static partial class Program
         // Re-resolve with config.Language (CLI --lang still takes top priority).
         lang = Messages.Resolve(cliLang, config.Language);
 
+        string? diagnosticsOutPath = null;
+        if ((command is "sync-full" or "sync-inc" or "inspect") &&
+            !TryReadOptionalPathOption(args, "--diagnostics-out", out diagnosticsOutPath, out _))
+        {
+            Console.Error.WriteLine(Messages.Get(lang, "w3.diagnostics.cli.outMissingValue"));
+            return 2;
+        }
+
         using var cts = new CancellationTokenSource();
         if (command == "daemon" && HasFlag(args, "--parent-stdin"))
         {
@@ -103,7 +113,11 @@ internal static partial class Program
         using var alertNotifier = new WebhookAlertNotifier();
         var fileLogger = new RollingFileLogger(config.Logging);
         var progress = command == "daemon" ? new DaemonProgress(initial) : null;
+        IRunDiagnosticsCollector? runDiagnostics = null;
+        CreateW3CliRunDiagnostics(config, ref runDiagnostics);
         var engine = new SyncEngineService(registry, stateStore, alertNotifier, fileLogger, progress: progress);
+        engine.AttachRunDiagnostics(runDiagnostics);
+        runDiagnostics = engine.RunDiagnostics;
         var heartbeatStore = new HeartbeatFileStore(HeartbeatFileStore.ResolveHeartbeatPath(config), fileLogger);
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -112,15 +126,26 @@ internal static partial class Program
         };
 
         var targets = SelectTables(config, tableFilter);
-        if (command is not ("check" or "daemon" or "config") && targets.Count == 0 && !(command == "pending" && tableFilter is null))
+        if (command is not ("check" or "daemon" or "config" or "preflight" or "recovery" or "diagnostics")
+            && targets.Count == 0 && !(command == "pending" && tableFilter is null))
         {
             Console.Error.WriteLine(Messages.Format(lang, "cli.no_tables", tableFilter ?? "*"));
             return 2;
         }
 
+        var cliContext = new CliCommandContext(
+            args, command, configPath, lang, initial, config, registry, engine, stateStore, targets, tableFilter,
+            fileLogger, cts.Token, runDiagnostics);
+
         try
         {
-            return command switch
+            var w3Task = DispatchW3(cliContext);
+            if (w3Task is not null)
+            {
+                return await w3Task;
+            }
+
+            var commandExitCode = command switch
             {
                 "config" => await MigrateAsync(args, lang, initial, registry, stateStore, cts.Token),
                 "check" when config.DocumentV2 is not null => await CheckConnectionsAsync(lang, config, registry, cts.Token),
@@ -139,6 +164,13 @@ internal static partial class Program
                     GetIntOption(args, "--interval-seconds", 60), GetIntOption(args, "--inspect-minutes", 30), cts.Token),
                 _ => UnknownCommand(lang, command)
             };
+            if (diagnosticsOutPath is not null && commandExitCode is 0 or 1 && !cts.IsCancellationRequested)
+            {
+                await TryExportRunDiagnosticsReportAsync(lang, fileLogger, runDiagnostics, config, tableFilter,
+                    diagnosticsOutPath);
+            }
+
+            return commandExitCode;
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
@@ -152,6 +184,37 @@ internal static partial class Program
             return 1;
         }
     }
+
+    /// <summary>Dispatches the four W3 command families through their zero-conflict partial hooks.</summary>
+    internal static Task<int>? DispatchW3(CliCommandContext ctx)
+    {
+        Task<int>? task = null;
+        switch (ctx.Command.ToLowerInvariant())
+        {
+            case "preflight":
+                TryDispatchW3Preflight(ctx, ref task);
+                break;
+            case "mapping":
+                TryDispatchW3Mapping(ctx, ref task);
+                break;
+            case "recovery":
+                TryDispatchW3Recovery(ctx, ref task);
+                break;
+            case "diagnostics":
+                TryDispatchW3Diagnostics(ctx, ref task);
+                break;
+        }
+
+        return task;
+    }
+
+    // W3 per-package hooks. No accessibility modifier keeps them optional (the compiler removes
+    // the calls when a package is not integrated), so any subset of packages compiles.
+    static partial void CreateW3CliRunDiagnostics(LetheWakeConfig config, ref IRunDiagnosticsCollector? collector);
+    static partial void TryDispatchW3Preflight(CliCommandContext ctx, ref Task<int>? task);
+    static partial void TryDispatchW3Mapping(CliCommandContext ctx, ref Task<int>? task);
+    static partial void TryDispatchW3Recovery(CliCommandContext ctx, ref Task<int>? task);
+    static partial void TryDispatchW3Diagnostics(CliCommandContext ctx, ref Task<int>? task);
 
     private static IReadOnlyList<ISourceAdapter> BuildEnabledSourceAdapters()
     {
@@ -390,6 +453,8 @@ internal static partial class Program
             }
             var elapsed = (report.FinishedAtUtc - report.StartedAtUtc).TotalSeconds.ToString("F2");
 
+            if (report.Verification is { } check)
+                Console.WriteLine(Messages.Get(lang, "web.audit." + check.State));
             if (report.Succeeded)
             {
                 var okMsg = Messages.Format(
@@ -412,6 +477,8 @@ internal static partial class Program
                 var errMsg = Messages.Format(lang, "sync.fail", table.Name, Messages.ExplainFailure(lang, report.ErrorMessage));
                 Console.Error.WriteLine(errMsg);
                 logger.Error(errMsg);
+                await WriteFailureDetailAsync(lang, engine, config, table, report.ErrorMessage,
+                    mode == SyncMode.Full ? PreflightOperation.SyncFull : PreflightOperation.SyncIncremental, logger, ct);
             }
         }
 
@@ -444,12 +511,19 @@ internal static partial class Program
                 exitCode = 1;
             }
 
+            var inspectOperation = (autoHealOverride ?? config.Inspection.AutoHealOnMismatch)
+                ? PreflightOperation.InspectAutoHeal
+                : PreflightOperation.InspectReadOnly;
             if (report.ColdReport is { } cold)
             {
                 PrintInspection(lang, logger, cold);
+                if (!cold.Succeeded)
+                    await WriteFailureDetailAsync(lang, engine, config, table, cold.ErrorMessage, inspectOperation, logger, ct);
             }
 
             PrintInspection(lang, logger, report);
+            if (!report.Succeeded)
+                await WriteFailureDetailAsync(lang, engine, config, table, report.ErrorMessage, inspectOperation, logger, ct);
         }
 
         return exitCode;
@@ -523,6 +597,33 @@ internal static partial class Program
         logger.Info(startMsg);
 
         var nextInspectAt = DateTimeOffset.UtcNow.AddMinutes(inspectIntervalMinutes);
+        Task audit = Task.CompletedTask;
+        var attempted = new Dictionary<string,DateTimeOffset>();
+        async Task CompareOne(LetheWakeConfig snapshot, IReadOnlyList<TableSyncConfig> items)
+        {
+            if (engine is not SyncEngineService concrete) return;
+            foreach (var item in items)
+            {
+                var policy = item.Verification ?? new VerificationPolicy();
+                if (policy.Mode == VerificationMode.ReceiptOnly ||
+                    !LetheWake.Core.Reconciliation.FullAudit.InWindow(policy, DateTimeOffset.UtcNow)) continue;
+                try
+                {
+                    var last = LetheWake.Core.Reconciliation.FullAudit.Latest(snapshot,item);
+                    if (last != null && DateTimeOffset.UtcNow - last.Finished < TimeSpan.FromHours(policy.IntervalHours)) continue;
+                    if (attempted.TryGetValue(item.Name,out var start) && DateTimeOffset.UtcNow - start < TimeSpan.FromMinutes(5)) continue;
+                    attempted[item.Name] = DateTimeOffset.UtcNow;
+                    var result = await concrete.Audit.RunAsync(snapshot,item,ct);
+                    logger.Info($"audit_complete id={result.RunId} status={result.State}");
+                    break;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception error)
+                {
+                    logger.Info($"audit_unavailable type={error.GetType().Name}");
+                }
+            }
+        }
         using var pumpStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var heartbeatPath = HeartbeatFileStore.ResolveHeartbeatPath(configuration.Active.Config);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(heartbeatPath))!);
@@ -552,6 +653,11 @@ internal static partial class Program
 
                 var failure = syncRc == 0 && inspectRc == 0 ? null : $"cycle_failed(syncRc={syncRc}, inspectRc={inspectRc})";
                 progress.CompleteCycle(failure);
+                if (audit.IsCompleted)
+                {
+                    await audit;
+                    audit = Task.Run(() => CompareOne(config,tables));
+                }
                 await Task.Delay(TimeSpan.FromSeconds(effectiveInterval), ct);
             }
         }
@@ -567,6 +673,7 @@ internal static partial class Program
         finally
         {
             await pumpStop.CancelAsync();
+            await audit;
             await pump;
             await progress.PublishAsync(heartbeatStore, logger, CancellationToken.None,
                 fault is null ? "Stopped" : "Crashed", fault);
@@ -621,6 +728,132 @@ internal static partial class Program
         return 2;
     }
 
+    private static string? FailureCode(string? errorMessage)
+    {
+        if (string.IsNullOrWhiteSpace(errorMessage))
+        {
+            return null;
+        }
+
+        var value = errorMessage.Trim();
+        var colon = value.IndexOf(':');
+        if (colon >= 0)
+        {
+            value = value[..colon].Trim();
+        }
+
+        if (value.Length is < 2 or > 96 || !char.IsAsciiLetter(value[0]))
+        {
+            return null;
+        }
+
+        foreach (var c in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '.' or '-'))
+            {
+                return null;
+            }
+        }
+
+        return value;
+    }
+
+    /// <summary>
+    /// Add the machine code, exact table, localized reason and safe next step after an existing
+    /// CLI failure line. The original CLI text/exit code is preserved; every new token comes
+    /// from the shared Messages catalog and any error-message detail stays where it already was.
+    /// </summary>
+    private static async Task WriteFailureDetailAsync(
+        AppLanguage lang,
+        ISyncEngineService engine,
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        string? errorMessage,
+        PreflightOperation operation,
+        RollingFileLogger logger,
+        CancellationToken ct)
+    {
+        var code = FailureCode(errorMessage);
+        if (code is null)
+        {
+            return;
+        }
+
+        var catalog = Messages.GetCatalog(AppLanguage.ZhCn);
+        var preflightCode = catalog.ContainsKey("preflight.code." + code);
+        PreflightReport? report = null;
+        if (engine is SyncEngineService sync && preflightCode)
+        {
+            try
+            {
+                report = await sync.PreflightAsync(config, table, operation, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // The original report already explains the failure; never mask it with a
+                // secondary display-only preflight.
+                report = null;
+            }
+        }
+
+        PreflightCheckItem? match = null;
+        if (report is not null)
+        {
+            match = report.Checks.FirstOrDefault(c =>
+                        string.Equals(c.Code, code, StringComparison.Ordinal) && c.BlocksOperation)
+                    ?? report.Checks.FirstOrDefault(c => string.Equals(c.Code, code, StringComparison.Ordinal));
+        }
+
+        string? nextCode = null;
+        string? nextKey = null;
+        if (!string.IsNullOrWhiteSpace(match?.NextStepCode))
+        {
+            const string prefix = "preflight.next.";
+            var raw = match!.NextStepCode!.Trim();
+            nextCode = raw.StartsWith(prefix, StringComparison.Ordinal) ? raw[prefix.Length..] : raw;
+            var key = prefix + nextCode;
+            if (catalog.ContainsKey(key))
+            {
+                nextKey = key;
+            }
+        }
+
+        if (nextKey is null && catalog.ContainsKey("preflight.next." + code))
+        {
+            nextCode = code;
+            nextKey = "preflight.next." + code;
+        }
+
+        var reasonKey = preflightCode
+            ? "preflight.code." + code
+            : catalog.ContainsKey("error." + code) ? "error." + code : null;
+        var reason = reasonKey is null ? null : Messages.Get(lang, reasonKey);
+        var next = nextKey is null ? null : Messages.Get(lang, nextKey);
+        if (next is null && reasonKey is not null && reasonKey.StartsWith("error.", StringComparison.Ordinal))
+        {
+            next = reason;
+        }
+        var headline = $"[{code}] table={table.Name} targetTable={table.TargetTable} " +
+            $"nextStepCode={nextCode ?? "-"} nextStepKey={nextKey ?? "-"}";
+        Console.Error.WriteLine(headline);
+        logger.Error(headline);
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            Console.Error.WriteLine(reason);
+            logger.Error(reason);
+        }
+
+        if (!string.IsNullOrWhiteSpace(next))
+        {
+            Console.Error.WriteLine(next);
+            logger.Error(next);
+        }
+    }
+
     private static void PrintUsage(AppLanguage lang)
     {
         var enabledSources = new List<string>();
@@ -640,3 +873,20 @@ internal static partial class Program
         Console.WriteLine(Messages.Get(lang, "plugins.help"));
     }
 }
+
+/// <summary>Frozen W3 registration surface shared by the per-package CLI partial hooks.</summary>
+internal sealed record CliCommandContext(
+    string[] Args,
+    string Command,
+    string ConfigPath,
+    AppLanguage Language,
+    HostConfiguration Initial,
+    LetheWakeConfig Config,
+    IConnectorRegistry Registry,
+    SyncEngineService Engine,
+    IStateStore StateStore,
+    IReadOnlyList<TableSyncConfig> Targets,
+    string? TableFilter,
+    RollingFileLogger FileLogger,
+    CancellationToken CancellationToken,
+    IRunDiagnosticsCollector? RunDiagnostics);

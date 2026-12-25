@@ -11,7 +11,7 @@ namespace LetheWake.Sources.MySql;
 /// MySQL source adapter (WMS / OA databases) backed by MySqlConnector.
 /// All SQL emission is delegated to MySqlSqlWriter (NameGuard-checked, parameterized).
 /// </summary>
-public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITableCatalog<SourceConnectionConfig>, ISourceConnectionBuilder, ISourceConnectionUpdater
+public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITableCatalog<SourceConnectionConfig>, ISourceConnectionBuilder, ISourceConnectionUpdater, ISourceCapabilityProbe
 {
     public async Task<IReadOnlyList<string>> ListTablesAsync(SourceConnectionConfig config, string? schema, CancellationToken ct)
     {
@@ -120,6 +120,15 @@ public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITable
             var isPk = !reader.IsDBNull(6) && reader.GetString(6).Equals("PRI", StringComparison.OrdinalIgnoreCase);
 
             var canonical = MySqlSqlWriter.MapNativeType(nativeType);
+            if (nativeType.Equals("bit", StringComparison.OrdinalIgnoreCase) &&
+                !reader.GetString(7).Equals("bit(1)", StringComparison.OrdinalIgnoreCase))
+            {
+                // BIT(n) is an unsigned bit field. DECIMAL(20,0) also covers BIT(64).
+                canonical = CanonicalType.Decimal;
+                nativeType = "DECIMAL";
+                precision = 20;
+                scale = 0;
+            }
             if (reader.GetString(7).Contains("unsigned", StringComparison.OrdinalIgnoreCase))
             {
                 if (nativeType.Equals("bigint", StringComparison.OrdinalIgnoreCase))
@@ -142,6 +151,18 @@ public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITable
         var fingerprint = SchemaFingerprint.Compute(table.SourceSchema, table.SourceTable, cols);
         return new TableSchema(table.SourceSchema, table.SourceTable, cols, fingerprint);
     }
+
+    /// <summary>
+    /// Optional 05-C2 capability probe. MySQL has no sequence-ordered Oracle MLOG and no Data Guard
+    /// visible-commit boundary, so no safe boundary or source cleanup can be proven here: return
+    /// the frozen conservative Unknown facts. Existing UpdateTime / CURRENT_TIMESTAMP(6) metadata,
+    /// SQL translation and incremental behaviour are unchanged.
+    /// </summary>
+    public Task<SourceCapabilityFacts> ProbeCapabilityFactsAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        CancellationToken ct) =>
+        Task.FromResult(SourceCapabilityFacts.Unknown with { BlockerCode = "mysql_capability_facts_unavailable" });
 
     public async Task<IReadOnlyList<SplitSpec>> PlanFullSplitsAsync(
         SourceConnectionConfig connection,
@@ -190,8 +211,9 @@ public sealed class MySqlSourceAdapter : ISourceAdapter, ISourceBoundary, ITable
         [EnumeratorCancellation] CancellationToken ct)
     {
         var stmt = MySqlSqlWriter.WriteSelect(table, split);
-
-        await using var conn = new MySqlConnection(CredentialResolver.ResolveConnectionString(connection));
+        var settings = new MySqlConnectionStringBuilder(CredentialResolver.ResolveConnectionString(connection));
+        if (!settings.ContainsKey("Treat Tiny As Boolean")) settings.TreatTinyAsBoolean = false;
+        await using var conn = new MySqlConnection(settings.ConnectionString);
         await conn.OpenAsync(ct);
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
 

@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using LetheWake.Contracts;
+using LetheWake.Core.Diagnostics;
 
 namespace LetheWake.Host.Web;
 
@@ -19,6 +22,10 @@ public sealed record WebTaskSnapshot(
     // Summary remains readable by older clients. The key lets each operator use their own language.
     public string? SummaryKey { get; init; }
     public string[]? SummaryArgs { get; init; }
+    // Optional W3 diagnostics correlation; all init-only and backward compatible (older clients ignore them).
+    public string? RunId { get; init; }
+    public string? FirstErrorCode { get; init; }
+    public string? StageSummary { get; init; }
 }
 
 /// <summary>
@@ -27,6 +34,16 @@ public sealed record WebTaskSnapshot(
 public sealed class WebTaskManager : IDisposable
 {
     private readonly ConcurrentDictionary<string, TrackedTask> _tasks = new(StringComparer.Ordinal);
+    private IRunDiagnosticsCollector? _runDiagnostics;
+
+    /// <summary>Associates completed/running tasks with the in-process diagnostics collector (never persisted).</summary>
+    public void AttachRunDiagnostics(IRunDiagnosticsCollector? collector)
+    {
+        if (collector is not null)
+        {
+            _runDiagnostics = collector;
+        }
+    }
 
     public WebTaskSnapshot Start(string action, string target, Func<CancellationToken, Task<string>> work)
         => Start(action, target, async ct => new TaskSummary(await work(ct)), null, null);
@@ -36,7 +53,8 @@ public sealed class WebTaskManager : IDisposable
     {
         var id = Guid.NewGuid().ToString("N")[..12];
         var cts = new CancellationTokenSource();
-        var tracked = new TrackedTask(id, action, target, DateTimeOffset.UtcNow, cts)
+        var binding = new RunDiagnosticsBinding();
+        var tracked = new TrackedTask(id, action, target, DateTimeOffset.UtcNow, cts, binding)
         {
             ConfigVersion = configVersion,
             CatalogVersion = catalogVersion
@@ -45,6 +63,7 @@ public sealed class WebTaskManager : IDisposable
 
         _ = Task.Run(async () =>
         {
+            using var runBinding = RunDiagnosticsBinding.Enter(binding);
             try
             {
                 var summary = await work(cts.Token);
@@ -64,7 +83,7 @@ public sealed class WebTaskManager : IDisposable
             }
         });
 
-        return tracked.ToSnapshot();
+        return tracked.ToSnapshot(_runDiagnostics);
     }
 
     public bool TryCancel(string taskId)
@@ -82,7 +101,7 @@ public sealed class WebTaskManager : IDisposable
         _tasks.Values
             .OrderByDescending(t => t.StartedAtUtc)
             .Take(Math.Clamp(limit, 1, 100))
-            .Select(t => t.ToSnapshot())
+            .Select(t => t.ToSnapshot(_runDiagnostics))
             .ToList();
 
     private void TrimOldTasks()
@@ -120,15 +139,18 @@ public sealed class WebTaskManager : IDisposable
     private sealed class TrackedTask : IDisposable
     {
         private readonly CancellationTokenSource _cts;
+        private readonly RunDiagnosticsBinding _binding;
         private readonly Lock _gate = new();
 
-        public TrackedTask(string taskId, string action, string target, DateTimeOffset startedAtUtc, CancellationTokenSource cts)
+        public TrackedTask(string taskId, string action, string target, DateTimeOffset startedAtUtc,
+            CancellationTokenSource cts, RunDiagnosticsBinding binding)
         {
             TaskId = taskId;
             Action = action;
             Target = target;
             StartedAtUtc = startedAtUtc;
             _cts = cts;
+            _binding = binding;
         }
 
         public string TaskId { get; }
@@ -195,20 +217,59 @@ public sealed class WebTaskManager : IDisposable
             }
         }
 
-        public WebTaskSnapshot ToSnapshot()
+        public WebTaskSnapshot ToSnapshot(IRunDiagnosticsCollector? collector)
         {
             lock (_gate)
             {
+                RunDiagnosticSummary? run = null;
+                var runId = _binding.RunId;
+                if (runId is not null && collector is not null)
+                {
+                    try
+                    {
+                        run = collector.GetRun(runId);
+                    }
+                    catch (Exception)
+                    {
+                        // Diagnostics are advisory: a task snapshot must stay readable even if lookup fails.
+                        run = null;
+                    }
+                }
+
                 return new WebTaskSnapshot(TaskId, Action, Target, _status, StartedAtUtc, _finishedAtUtc, _summary?.Text, _errorMessage)
                 {
                     ConfigVersion = ConfigVersion,
                     CatalogVersion = CatalogVersion,
                     SummaryKey = _summary?.Key,
-                    SummaryArgs = _summary?.Arguments
+                    SummaryArgs = _summary?.Arguments,
+                    RunId = runId,
+                    FirstErrorCode = run?.FirstErrorCode,
+                    StageSummary = BuildStageSummary(run)
                 };
             }
         }
 
         public void Dispose() => _cts.Dispose();
+    }
+
+    private static string? BuildStageSummary(RunDiagnosticSummary? run)
+    {
+        if (run is null)
+        {
+            return null;
+        }
+
+        var parts = new List<string>();
+        foreach (var stage in run.StageSummaries)
+        {
+            if (!stage.Collected || stage.SampleCount <= 0 || stage.P50Ms is not { } p50 || !double.IsFinite(p50))
+            {
+                continue;
+            }
+
+            parts.Add($"{stage.Stage}={p50.ToString("0.###", CultureInfo.InvariantCulture)}ms");
+        }
+
+        return parts.Count == 0 ? null : string.Join("; ", parts);
     }
 }

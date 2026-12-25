@@ -1,4 +1,5 @@
 using LetheWake.Contracts;
+using LetheWake.Core.Mapping;
 
 namespace LetheWake.Core.Translation;
 
@@ -18,6 +19,7 @@ internal static class FingerprintSqlWriter
 {
     public static int SumScale(TableSyncConfig table)
     {
+        FingerprintSemantics.RequireProven(table);
         var numeric = Find(table, table.ChecksumNumericColumn!);
         if (numeric is null)
         {
@@ -34,12 +36,23 @@ internal static class FingerprintSqlWriter
 
     public static string HashSum(TableSyncConfig table, FingerprintDialect dialect)
     {
+        FingerprintSemantics.RequireProven(table);
         if (table.ChecksumColumns.Count == 0)
         {
             return "NULL";
         }
 
-        var parts = table.ChecksumColumns.Select(name =>
+        // Preserve count-only configurations; a field fingerprint must bind the
+        // payload to its complete physical key, including an immutable partition key.
+        var columns = table.ChecksumColumns.AsEnumerable();
+        if (table.ResolvedSchema != null && (table.PrimaryKeys.Count != 0 ||
+            table.ResolvedSchema.Columns.Any(c => c.IsPrimaryKey)))
+        {
+            var keys = TargetKey.Resolve(table);
+            columns = keys.Concat(columns).Distinct(StringComparer.OrdinalIgnoreCase);
+            FingerprintSemantics.RequireProven(table with { ChecksumColumns = columns.ToList() });
+        }
+        var parts = columns.Select(name =>
         {
             var column = Find(table, name);
             var id = dialect == FingerprintDialect.Oracle

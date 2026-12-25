@@ -24,10 +24,14 @@ public static partial class Messages
               lethewake check     --config <路径> [--lang zh-CN|en-US]
               lethewake describe  --config <路径> [--table <表名>] [--ddl] [--lang zh-CN|en-US]
               lethewake preview   --config <路径> [--table <表名>] [--limit 20] [--lang zh-CN|en-US]
-              lethewake sync-full --config <路径> [--table <表名>] [--lang zh-CN|en-US]
-              lethewake sync-inc  --config <路径> [--table <表名>] [--lang zh-CN|en-US]
-              lethewake inspect   --config <路径> [--table <表名>] [--heal | --no-heal] [--lang zh-CN|en-US]
+              lethewake sync-full --config <路径> [--table <表名>] [--diagnostics-out <路径>] [--lang zh-CN|en-US]
+              lethewake sync-inc  --config <路径> [--table <表名>] [--diagnostics-out <路径>] [--lang zh-CN|en-US]
+              lethewake inspect   --config <路径> [--table <表名>] [--heal | --no-heal] [--diagnostics-out <路径>] [--lang zh-CN|en-US]
               lethewake daemon    --config <路径> [--table <表名>] [--interval-seconds 60] [--inspect-minutes 30] [--lang zh-CN|en-US]
+              lethewake preflight   --config <路径> [--table <表名>] [--op full|inc|scheduled|inspect|heal|rebuild|create-target] [--json] [--lang zh-CN|en-US]
+              lethewake mapping     inspect|preview|apply --config <路径> --table <表名> [--json] [--lang zh-CN|en-US]
+              lethewake recovery    list|detail|recheck|preview|audit --config <路径> [--table <表名>] [--label <标签>] [--json] [--lang zh-CN|en-US]
+              lethewake diagnostics summary|export --config <路径> [--table <表名>] [--preview] [--out <路径>] [--input <路径>] [--json] [--lang zh-CN|en-US]
 
             退出码: 0 = 成功, 1 = 执行失败, 2 = 参数或配置错误, 130 = 已取消
             """,
@@ -180,10 +184,14 @@ public static partial class Messages
               lethewake check     --config <path> [--lang zh-CN|en-US]
               lethewake describe  --config <path> [--table <name>] [--ddl] [--lang zh-CN|en-US]
               lethewake preview   --config <path> [--table <name>] [--limit 20] [--lang zh-CN|en-US]
-              lethewake sync-full --config <path> [--table <name>] [--lang zh-CN|en-US]
-              lethewake sync-inc  --config <path> [--table <name>] [--lang zh-CN|en-US]
-              lethewake inspect   --config <path> [--table <name>] [--heal | --no-heal] [--lang zh-CN|en-US]
+              lethewake sync-full --config <path> [--table <name>] [--diagnostics-out <path>] [--lang zh-CN|en-US]
+              lethewake sync-inc  --config <path> [--table <name>] [--diagnostics-out <path>] [--lang zh-CN|en-US]
+              lethewake inspect   --config <path> [--table <name>] [--heal | --no-heal] [--diagnostics-out <path>] [--lang zh-CN|en-US]
               lethewake daemon    --config <path> [--table <name>] [--interval-seconds 60] [--inspect-minutes 30] [--lang zh-CN|en-US]
+              lethewake preflight   --config <path> [--table <name>] [--op full|inc|scheduled|inspect|heal|rebuild|create-target] [--json] [--lang zh-CN|en-US]
+              lethewake mapping     inspect|preview|apply --config <path> --table <name> [--json] [--lang zh-CN|en-US]
+              lethewake recovery    list|detail|recheck|preview|audit --config <path> [--table <name>] [--label <label>] [--json] [--lang zh-CN|en-US]
+              lethewake diagnostics summary|export --config <path> [--table <name>] [--preview] [--out <path>] [--input <path>] [--json] [--lang zh-CN|en-US]
 
             Exit codes: 0 = success, 1 = failed, 2 = invalid args/config, 130 = cancelled
             """,
@@ -342,8 +350,37 @@ public static partial class Messages
         AddEditorMessages(catalog, zh);
         AddOperationsMessages(catalog, zh);
         AddDetailMessages(catalog, zh);
+        AddW1ErrorMessages(catalog, zh);
+        AddPreflightMessages(catalog, zh);
+        AddW301Messages(catalog, zh);
+        AddW302Messages(catalog, zh);
+        AddW303Messages(catalog, zh);
+        AddReplicaMessages(catalog, zh);
+        AddAuditMessages(catalog, zh);
+        AddW304Messages(catalog, zh);
+        AddW305Messages(catalog, zh);
+        AddW306Messages(catalog, zh);
+        AddW307Messages(catalog, zh);
+        AddW3Fix0107Messages(catalog, zh);
+        AddW3Fix0105Messages(catalog, zh);
+        AddW3Fix0106Messages(catalog, zh);
+        AddW3Fix0102Messages(catalog, zh);
         return catalog.ToFrozenDictionary(StringComparer.Ordinal);
     }
+
+    // W3 per-package message hooks. They deliberately have no accessibility modifier so an
+    // unimplemented package hook is removed by the compiler (zero conflict, zero cost).
+    static partial void AddW301Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW302Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW303Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW304Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW305Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW306Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW307Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW3Fix0107Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW3Fix0105Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW3Fix0106Messages(Dictionary<string, string> catalog, bool zh);
+    static partial void AddW3Fix0102Messages(Dictionary<string, string> catalog, bool zh);
 
     public static IReadOnlyDictionary<string, string> GetCatalog(AppLanguage language) =>
         language == AppLanguage.ZhCn ? s_zhCn : s_enUs;

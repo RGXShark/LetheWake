@@ -285,6 +285,16 @@ public static class LocalCredentialStore
         return File.ReadAllBytes(path);
     }
 
+    internal static byte[] AuditKey(string binding, bool create)
+    {
+        var key = RecordKey(Root(), create);
+        try
+        {
+            return HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("LetheWake/audit/v1/" + binding));
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
     public static string Save(string scope, string value, string? owner = null)
     {
         var root = Root();

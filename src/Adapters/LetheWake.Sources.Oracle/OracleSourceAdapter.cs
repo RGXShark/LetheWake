@@ -6,6 +6,7 @@ using LetheWake.Contracts;
 using LetheWake.Core.Security;
 using LetheWake.Core.Translation;
 using Oracle.ManagedDataAccess.Client;
+using Oracle.ManagedDataAccess.Types;
 
 namespace LetheWake.Sources.Oracle;
 
@@ -14,7 +15,7 @@ namespace LetheWake.Sources.Oracle;
 /// Supports multi-tier parallel splitting (ROWID extents -> PartitionColumn time ranges -> numeric PK ranges -> full scan),
 /// UPDATE_TIME / MLOG$_ incremental modes, 38-digit NUMBER overflow protection, and cross-DB MD5 partition fingerprints.
 /// </summary>
-public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITableCatalog<SourceConnectionConfig>, ISourceConnectionBuilder, ISourceConnectionUpdater
+public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITableCatalog<SourceConnectionConfig>, ISourceConnectionBuilder, ISourceConnectionUpdater, ISourceCapabilityProbe
 {
     public async Task<IReadOnlyList<string>> ListTablesAsync(SourceConnectionConfig config, string? schema, CancellationToken ct)
     {
@@ -143,11 +144,32 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
 
         await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
         await conn.OpenAsync(ct);
-        await using var cmd = CreateCommand(conn, OracleSqlWriter.WriteSourceTimeQuery(), connection.CommandTimeoutSeconds);
-        var clock = await cmd.ExecuteScalarAsync(ct);
-        return clock is DateTime time
-            ? new SyncWatermark(new DateTimeOffset(time), null, DateTimeOffset.UtcNow)
-            : throw new InvalidOperationException("source_clock_unavailable");
+
+        // A lag sample does not bind business timestamps to replayed commits.
+        var query = new OracleConnectionCapabilityQuery(conn, connection.CommandTimeoutSeconds);
+        var role = await OracleSourceCapabilityProbe.ProbeRoleAsync(query, ct);
+        if (role.IsPhysicalStandby)
+            throw new InvalidOperationException("source_boundary_unavailable");
+        var clock = await ReadSourceClockAsync(query, ct);
+        var boundary = SourceReadWindow.ResolveUpperBound(role, clock);
+        if (!boundary.IsVerified)
+        {
+            throw new InvalidOperationException($"source_visibility_unverified:{boundary.ReasonCode}");
+        }
+
+        return new SyncWatermark(new DateTimeOffset(boundary.SafeUpperExclusive!.Value), null, DateTimeOffset.UtcNow);
+    }
+
+    private static async Task<DateTime> ReadSourceClockAsync(IOracleCapabilityQuery query, CancellationToken ct)
+    {
+        var result = await query.QueryAsync(OracleSqlWriter.WriteSourceTimeQuery(), ct);
+        if (!result.Succeeded || result.Rows.Count == 0 || result.Rows[0].Length == 0 ||
+            result.Rows[0][0] is not DateTime time)
+        {
+            throw new InvalidOperationException("source_clock_unavailable");
+        }
+
+        return time;
     }
 
     public async Task<TableSchema> DescribeTableAsync(
@@ -169,35 +191,43 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
             }
         }
 
-        var cols = new List<ColumnSchema>();
+        var rawColumns = new List<OracleCatalogColumn>();
         var colStmt = OracleSqlWriter.WriteDescribeColumnsQuery(table.SourceSchema, table.SourceTable);
         await using (var colCmd = CreateCommand(conn, colStmt, connection.CommandTimeoutSeconds))
         await using (var reader = await colCmd.ExecuteReaderAsync(ct))
         {
             while (await reader.ReadAsync(ct))
             {
-                var name = reader.GetString(0);
-                var nativeType = reader.GetString(1);
-                var nullable = !reader.IsDBNull(2) && reader.GetString(2).Equals("Y", StringComparison.OrdinalIgnoreCase);
-                int? precision = reader.IsDBNull(3) ? null : Convert.ToInt32(reader.GetValue(3));
-                int? scale = reader.IsDBNull(4) ? null : Convert.ToInt32(reader.GetValue(4));
-                int? maxLen = reader.IsDBNull(5) ? null : Convert.ToInt32(reader.GetValue(5));
+                // Keep the dictionary values verbatim: data_precision null is NOT 0 and data_scale
+                // may be negative. Nullability is decided by Oracle's own 'Y'/'N' text.
+                var row = new object?[6];
+                for (var ordinal = 0; ordinal < row.Length; ordinal++)
+                {
+                    row[ordinal] = reader.IsDBNull(ordinal) ? null : reader.GetValue(ordinal);
+                }
 
-                var canonical = OracleSqlWriter.MapNativeType(nativeType, precision, scale);
-                cols.Add(new ColumnSchema(
-                    name,
-                    canonical,
-                    nativeType,
-                    nullable,
-                    precision,
-                    scale,
-                    maxLen,
-                    pkSet.Contains(name)));
+                rawColumns.Add(OracleCatalogColumn.FromRow(row));
             }
         }
 
-        var fingerprint = SchemaFingerprint.Compute(table.SourceSchema, table.SourceTable, cols);
-        return new TableSchema(table.SourceSchema, table.SourceTable, cols, fingerprint);
+        return OracleCatalogMetadata.BuildTableSchema(
+            table.SourceSchema, table.SourceTable, rawColumns, (IReadOnlySet<string>)pkSet);
+    }
+
+    /// <summary>
+    /// Optional 05-C2 capability probe (frozen 01-I contract): returns read-only source facts
+    /// (database role, apply lag / visible boundary, MLOG sequence facts). It never performs a
+    /// write and never decides a watermark.
+    /// </summary>
+    public async Task<SourceCapabilityFacts> ProbeCapabilityFactsAsync(
+        SourceConnectionConfig connection,
+        TableSyncConfig table,
+        CancellationToken ct)
+    {
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
+        await conn.OpenAsync(ct);
+        var query = new OracleConnectionCapabilityQuery(conn, connection.CommandTimeoutSeconds);
+        return await OracleSourceCapabilityProbe.ProbeCapabilityFactsAsync(query, table, ct);
     }
 
     public async Task<IReadOnlyList<SplitSpec>> PlanFullSplitsAsync(
@@ -308,7 +338,9 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
         }
         catch (OracleException ex) when (isMlog && ex.Number == 904)
         {
-            throw new InvalidOperationException("mlog_required_column_missing", ex);
+            // ORA-00904 carries the specific invalid identifier. Only an identifier naming
+            // SEQUENCE$$ is a missing sequence column; any other name is reported as itself.
+            throw new InvalidOperationException(OracleErrorClassifier.ClassifyMlogInvalidIdentifier(ex.Message), ex);
         }
     }
 
@@ -425,11 +457,24 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
             return;
         }
 
+        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
+        await conn.OpenAsync(ct);
+
+        // Source-side purge gate: only a dedicated, sequence-enabled MLOG on a verified writable
+        // primary may be cleaned. Missing SEQUENCE$$, a shared log, an unknown role or a read-only
+        // standby all block the destructive DELETE (fail-closed, before any DML is sent).
+        var capabilityQuery = new OracleConnectionCapabilityQuery(conn, connection.CommandTimeoutSeconds);
+        var capability = await OracleSourceCapabilityProbe.ProbeAsync(
+            capabilityQuery, table.SourceSchema, table.SourceTable, table.OracleMlogTable, ct);
+        var purge = SourceCapabilityPolicy.EvaluateOracleMlogPurge(capability, table.DedicatedOracleMlog);
+        if (!purge.Allowed)
+        {
+            throw new InvalidOperationException($"mlog_purge_blocked:{purge.ReasonCode}");
+        }
+
         var stmt = OracleSqlWriter.WritePurgeMlogStatement(
             table.SourceSchema, table.OracleMlogTable, after, watermark.LastSequence.Value);
 
-        await using var conn = new OracleConnection(CredentialResolver.ResolveConnectionString(connection));
-        await conn.OpenAsync(ct);
         await using var tx = conn.BeginTransaction();
         await using var cmd = CreateCommand(conn, stmt, connection.CommandTimeoutSeconds);
         cmd.Transaction = tx;
@@ -598,6 +643,14 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
             return null;
         }
 
+        var fieldType = reader.GetFieldType(ordinal);
+        if (fieldType == typeof(decimal) || fieldType == typeof(OracleDecimal))
+        {
+            // NUMBER: read OracleDecimal so a 38-digit value never passes through double/float.
+            // Exact System.Decimal when it fits; otherwise the invariant OracleDecimal text.
+            return OracleNumericValues.Normalize(reader.GetOracleDecimal(ordinal));
+        }
+
         try
         {
             return reader.GetValue(ordinal);
@@ -605,7 +658,7 @@ public sealed class OracleSourceAdapter : ISourceAdapter, ISourceBoundary, ITabl
         catch (OverflowException)
         {
             // Oracle NUMBER(38) exceeds C# decimal's 28-29 digit limit; preserve exact precision as string.
-            return reader.GetOracleDecimal(ordinal).ToString();
+            return OracleNumericValues.Normalize(reader.GetOracleDecimal(ordinal));
         }
     }
 

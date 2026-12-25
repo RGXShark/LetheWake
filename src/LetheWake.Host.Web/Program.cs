@@ -28,6 +28,8 @@ using LetheWake.Sources.Oracle;
 using LetheWake.Storage.Sqlite;
 #endif
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("LetheWake.Tests")]
+
 namespace LetheWake.Host.Web;
 
 public static partial class LetheWakeWebApp
@@ -58,7 +60,25 @@ public static partial class LetheWakeWebApp
         string? configFilePath = null,
         IDiagnosticLog? log = null)
         => Create(ConnectorRegistry.Create(sourceAdapters ?? [], dorisSink, null), args, config, engine,
-            stateStore, compiledSources, sourceAdapters, dorisSink, alertNotifier, configFilePath, log);
+            stateStore, compiledSources, sourceAdapters, dorisSink, timeProvider: null,
+            creationTokenLifetime: null, alertNotifier: alertNotifier, configFilePath: configFilePath, log: log);
+
+    public static WebApplication Create(
+        string[] args,
+        LetheWakeConfig config,
+        ISyncEngineService engine,
+        IStateStore stateStore,
+        IReadOnlyList<string> compiledSources,
+        IReadOnlyList<ISourceAdapter>? sourceAdapters,
+        IDorisSink? dorisSink,
+        TimeProvider? timeProvider,
+        TimeSpan? creationTokenLifetime = null,
+        IAlertNotifier? alertNotifier = null,
+        string? configFilePath = null,
+        IDiagnosticLog? log = null)
+        => Create(ConnectorRegistry.Create(sourceAdapters ?? [], dorisSink, null), args, config, engine,
+            stateStore, compiledSources, sourceAdapters, dorisSink, timeProvider, creationTokenLifetime,
+            alertNotifier, configFilePath, log);
 
     public static WebApplication Create(
         IConnectorRegistry registry,
@@ -69,6 +89,24 @@ public static partial class LetheWakeWebApp
         IReadOnlyList<string> compiledSources,
         IReadOnlyList<ISourceAdapter>? sourceAdapters = null,
         IDorisSink? dorisSink = null,
+        IAlertNotifier? alertNotifier = null,
+        string? configFilePath = null,
+        IDiagnosticLog? log = null)
+        => Create(registry, args, config, engine, stateStore, compiledSources, sourceAdapters, dorisSink,
+            timeProvider: null, creationTokenLifetime: null, alertNotifier: alertNotifier,
+            configFilePath: configFilePath, log: log);
+
+    public static WebApplication Create(
+        IConnectorRegistry registry,
+        string[] args,
+        LetheWakeConfig config,
+        ISyncEngineService engine,
+        IStateStore stateStore,
+        IReadOnlyList<string> compiledSources,
+        IReadOnlyList<ISourceAdapter>? sourceAdapters,
+        IDorisSink? dorisSink,
+        TimeProvider? timeProvider,
+        TimeSpan? creationTokenLifetime = null,
         IAlertNotifier? alertNotifier = null,
         string? configFilePath = null,
         IDiagnosticLog? log = null)
@@ -98,18 +136,20 @@ public static partial class LetheWakeWebApp
         app.Lifetime.ApplicationStopping.Register(() => taskManager.Dispose());
 
         MapApi(
-            registry,
-            app,
-            configStore,
-            taskManager,
-            engine,
-            stateStore,
-            compiledSources,
-            sourceAdapters ?? [],
-            dorisSink,
-            alertNotifier,
-            log,
-            !args.Contains("--disable-v2-edit", StringComparer.OrdinalIgnoreCase));
+            registry: registry,
+            endpoints: app,
+            configStore: configStore,
+            taskManager: taskManager,
+            engine: engine,
+            stateStore: stateStore,
+            compiledSources: compiledSources,
+            sourceAdapters: sourceAdapters ?? [],
+            dorisSink: dorisSink,
+            alertNotifier: alertNotifier,
+            timeProvider: timeProvider,
+            creationTokenLifetime: creationTokenLifetime,
+            log: log,
+            enableV2Edit: !args.Contains("--disable-v2-edit", StringComparer.OrdinalIgnoreCase));
         return app;
     }
 
@@ -124,8 +164,48 @@ public static partial class LetheWakeWebApp
         IDorisSink? dorisSink,
         IAlertNotifier? alertNotifier,
         IDiagnosticLog? log = null)
-        => MapApi(ConnectorRegistry.Create(sourceAdapters, dorisSink, null), endpoints, configStore, taskManager,
-            engine, stateStore, compiledSources, sourceAdapters, dorisSink, alertNotifier, log);
+        => MapApi(
+            registry: ConnectorRegistry.Create(sourceAdapters, dorisSink, null),
+            endpoints: endpoints,
+            configStore: configStore,
+            taskManager: taskManager,
+            engine: engine,
+            stateStore: stateStore,
+            compiledSources: compiledSources,
+            sourceAdapters: sourceAdapters,
+            dorisSink: dorisSink,
+            alertNotifier: alertNotifier,
+            timeProvider: null,
+            creationTokenLifetime: null,
+            log: log);
+
+    public static void MapApi(
+        IEndpointRouteBuilder endpoints,
+        ConfigDocumentStore configStore,
+        WebTaskManager taskManager,
+        ISyncEngineService engine,
+        IStateStore stateStore,
+        IReadOnlyList<string> compiledSources,
+        IReadOnlyList<ISourceAdapter> sourceAdapters,
+        IDorisSink? dorisSink,
+        IAlertNotifier? alertNotifier,
+        TimeProvider? timeProvider,
+        TimeSpan? creationTokenLifetime = null,
+        IDiagnosticLog? log = null)
+        => MapApi(
+            registry: ConnectorRegistry.Create(sourceAdapters, dorisSink, null),
+            endpoints: endpoints,
+            configStore: configStore,
+            taskManager: taskManager,
+            engine: engine,
+            stateStore: stateStore,
+            compiledSources: compiledSources,
+            sourceAdapters: sourceAdapters,
+            dorisSink: dorisSink,
+            alertNotifier: alertNotifier,
+            timeProvider: timeProvider,
+            creationTokenLifetime: creationTokenLifetime,
+            log: log);
 
     public static void MapApi(
         IConnectorRegistry registry,
@@ -140,7 +220,45 @@ public static partial class LetheWakeWebApp
         IAlertNotifier? alertNotifier,
         IDiagnosticLog? log = null,
         bool enableV2Edit = true)
+        => MapApi(
+            registry: registry,
+            endpoints: endpoints,
+            configStore: configStore,
+            taskManager: taskManager,
+            engine: engine,
+            stateStore: stateStore,
+            compiledSources: compiledSources,
+            sourceAdapters: sourceAdapters,
+            dorisSink: dorisSink,
+            alertNotifier: alertNotifier,
+            timeProvider: null,
+            creationTokenLifetime: null,
+            log: log,
+            enableV2Edit: enableV2Edit);
+
+    public static void MapApi(
+        IConnectorRegistry registry,
+        IEndpointRouteBuilder endpoints,
+        ConfigDocumentStore configStore,
+        WebTaskManager taskManager,
+        ISyncEngineService engine,
+        IStateStore stateStore,
+        IReadOnlyList<string> compiledSources,
+        IReadOnlyList<ISourceAdapter> sourceAdapters,
+        IDorisSink? dorisSink,
+        IAlertNotifier? alertNotifier,
+        TimeProvider? timeProvider,
+        TimeSpan? creationTokenLifetime = null,
+        IDiagnosticLog? log = null,
+        bool enableV2Edit = true)
     {
+        var approvalStore = new CreateTargetApprovalStore(timeProvider, creationTokenLifetime);
+        // The target readiness gate must probe the same sink adapter that will issue the DDL.
+        // Usually registry already wraps this dorisSink; rebuilding the builtin bindings from the
+        // explicit creator also covers custom hosts that passed a separately constructed registry.
+        var gateRegistry = dorisSink is null
+            ? registry
+            : ConnectorRegistry.Create(sourceAdapters ?? [], dorisSink, registry);
         configStore.BindState(stateStore);
         configStore.Tasks = taskManager;
         MapDatabaseEditor(endpoints, configStore, stateStore, registry, sourceAdapters, dorisSink, taskManager, enableV2Edit);
@@ -156,7 +274,11 @@ public static partial class LetheWakeWebApp
             // negotiation and execution (including a background task's first await).
             var snapshot = configStore.Snapshot;
             context.HttpContext.Items[dispatchKey] = snapshot;
-            if (snapshot.Config.DocumentV2 is not null && IsLegacyEdit(request))
+            // W3 mapping edit is version-aware and must reach its own handler under a V2
+            // document; the legacy-edit guard only protects the old pipeline editor routes.
+            var rawRoute = (request.HttpContext.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText?.TrimStart('/');
+            var isW3MappingEdit = string.Equals(rawRoute, "api/tables/{name}/mapping", StringComparison.Ordinal);
+            if (snapshot.Config.DocumentV2 is not null && IsLegacyEdit(request) && !isW3MappingEdit)
                 return Conflict("config_v2_required");
             if (RequiresV2Client(snapshot.Config, request, context.Arguments.OfType<RunTaskRequest>().FirstOrDefault()))
             {
@@ -317,7 +439,8 @@ public static partial class LetheWakeWebApp
 
         endpoints.MapGet("/api/tables", async (HttpContext http, CancellationToken ct) =>
         {
-            var cfg = RequestSnapshot(http).Config;
+            var snapshot = RequestSnapshot(http);
+            var cfg = snapshot.Config;
             await stateStore.InitializeAsync(ct);
             var recovery = stateStore as IRecoveryStore;
             var syncHistory = await stateStore.GetRecentSyncReportsAsync(null, 100, ct);
@@ -325,7 +448,20 @@ public static partial class LetheWakeWebApp
                 .GroupBy(r => r.TableName, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-            var items = new List<object>(cfg.Tables.Count);
+            // One project-wide read-only classification for the whole request. Every table item
+            // projects from this same list; there is no per-table classification loop, remote
+            // recheck or write here. A host without durable review storage keeps an empty list.
+            IReadOnlyList<RecoveryReviewBatch> classifiedBatches = [];
+            if (stateStore is IRecoveryReviewStore)
+            {
+                var recoveryReview = new RecoveryReviewService(stateStore, registry, timeProvider);
+                classifiedBatches = await recoveryReview.ClassifyProjectBatchesReadOnlyAsync(
+                    cfg, snapshot.Version, ct);
+            }
+
+            var pendingByTable = new Dictionary<string, IReadOnlyList<PendingOperation>>(StringComparer.OrdinalIgnoreCase);
+            var rows = new List<(TableSyncConfig Table, TablePlan? Plan, SyncWatermark? Watermark,
+                IReadOnlyList<PendingOperation> Pending, IReadOnlyList<TransferBatch> Batches)>(cfg.Tables.Count);
             foreach (var t in cfg.Tables)
             {
                 // A display-name lookup could show the previous target's watermark after remapping.
@@ -345,16 +481,26 @@ public static partial class LetheWakeWebApp
                     }
                 }
 
+                pendingByTable[t.Name] = pending;
+                rows.Add((t, plan, wm, pending, batches));
+            }
+
+            var summaries = RecoveryEvidenceSummaryProjector.ProjectByTable(cfg, classifiedBatches, pendingByTable);
+            var items = new List<object>(cfg.Tables.Count);
+            foreach (var row in rows)
+            {
+                var t = row.Table;
                 latestByTable.TryGetValue(t.Name, out var latest);
                 cfg.Sources.TryGetValue(t.SourceName, out var src);
                 var draft = PipelineDocument(cfg, t);
                 var actions = ActionList(cfg, t, registry);
+                summaries.TryGetValue(t.Name, out var recoverySummary);
                 items.Add(new
                 {
                     t.Name,
-                    PipelineId = plan?.PipelineId ?? t.PipelineId ?? t.Name,
-                    MappingHash = plan?.MappingHash,
-                    PlanValid = plan is not null && (draft is null || actions.Any(a => a.Allowed)),
+                    PipelineId = row.Plan?.PipelineId ?? t.PipelineId ?? t.Name,
+                    MappingHash = row.Plan?.MappingHash,
+                    PlanValid = row.Plan is not null && (draft is null || actions.Any(a => a.Allowed)),
                     Actions = actions,
                     ReadOnly = draft is not null && (!enableV2Edit || !ConfigDocumentStore.Editable(cfg.DocumentV2!, draft, registry)),
                     RecoveryAvailable = recovery is not null,
@@ -366,17 +512,20 @@ public static partial class LetheWakeWebApp
                     InitialSequence = t.InitialSequence?.ToString(CultureInfo.InvariantCulture),
                     t.LegacyMappingHash,
                     t.DedicatedOracleMlog,
-                    OpenBatches = batches.Select(b => new
+                    OpenBatches = row.Batches.Select(b => new
                     {
                         b.Label, b.Stage, b.ExpectedRows, LoadedRows = b.Receipt?.LoadedRows, State = b.Receipt?.State
                     }).ToArray(),
-                    Pending = pending.Select(p => new
+                    Pending = row.Pending.Select(p => new
                     {
                         p.Kind,
                         p.State,
                         p.Id,
                         Script = p.Kind == OperationKind.Script && p.State == OperationState.Manual ? p.Name : null
                     }).ToArray(),
+                    // The single evidence-classified source for every browser summary. The
+                    // legacy OpenBatches/Pending fields above stay for old clients.
+                    RecoverySummary = recoverySummary,
                     t.SourceName,
                     SourceKind = draft is null ? src?.Kind.ToString() ?? "Unknown" : PlanCompiler.SourceId(cfg, t),
                     t.SourceSchema,
@@ -399,8 +548,8 @@ public static partial class LetheWakeWebApp
                     t.MaxBatchBytes,
                     t.LookbackSeconds,
                     t.DownstreamMaterializedViews,
-                    Watermark = wm,
-                    LastSequenceText = wm?.LastSequence?.ToString(CultureInfo.InvariantCulture),
+                    Watermark = row.Watermark,
+                    LastSequenceText = row.Watermark?.LastSequence?.ToString(CultureInfo.InvariantCulture),
                     LatestSync = latest
                 });
             }
@@ -501,10 +650,6 @@ public static partial class LetheWakeWebApp
             return Results.Ok(rows);
         });
 
-        static string CreationToken(string version, string ddl) =>
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-                version + "\n" + ddl)));
-
         endpoints.MapPost("/api/tables/{name}/create-target", async (HttpContext http, string name,
             CreateDestinationRequest request, CancellationToken ct) =>
         {
@@ -519,17 +664,98 @@ public static partial class LetheWakeWebApp
             if (!request.Confirmed) return Conflict("confirmation_required");
             try
             {
-                var plan = TablePlan.Create(cfg, table);
+                // Freeze the trusted identity/target before the lock so every later check (DDL,
+                // approval context, target probe and recovery inventory) reads one snapshot only.
+                var context = ExecutionBindingFactory.CreateContext(cfg, table);
+                var frozenConfig = context.GetFrozenConfig();
+                var frozenTable = context.GetFrozenTable();
+                var trusted = context.Binding;
+                var plan = trusted.Plan;
                 await stateStore.InitializeAsync(ct);
                 await using var guard = await stateStore.TryAcquireTableLockAsync("target", plan.TargetKey, ct);
                 if (guard is null) return Conflict("target_busy");
-                var schema = await engine.DescribeTableAsync(cfg, table, ct);
-                var ddl = cfg.DocumentV2 is null ? DorisSqlWriter.WriteCreateTableDdl(cfg.Doris.Database, table, schema)
-                    : PlanCompiler.Ddl(cfg, table, schema, registry);
-                if (configStore.Snapshot.Version != snapshot.Version ||
-                    CreationToken(snapshot.Version, ddl) != request.Token) return Conflict("config_version_conflict");
-                await creator.CreateMissingTableAsync(cfg.Doris, new SqlStatement(ddl, []), ct);
-                return Results.Ok(new { ok = true });
+                var schema = await engine.DescribeTableAsync(frozenConfig, frozenTable, ct);
+                using var transforms = CompileCreateTargetTransforms(frozenConfig, frozenTable, schema, registry);
+                var output = transforms?.OutputTable ?? frozenTable;
+                var outputSchema = transforms?.OutputSchema ?? schema;
+                var ddl = frozenConfig.DocumentV2 is null
+                    ? DorisSqlWriter.WriteCreateTableDdl(frozenConfig.Doris.Database, frozenTable, schema)
+                    : DorisSqlWriter.WriteCreateTableDdl(frozenConfig.Doris.Database, output, outputSchema);
+                var approvalContext = CreateTargetApproval.Context(frozenConfig.ProjectName, frozenTable, plan,
+                    snapshot.Version, ddl);
+                var rejection = configStore.Snapshot.Version != snapshot.Version
+                    ? CreateTargetApprovalCodes.ConfigChanged
+                    : approvalStore.Validate(request.Token, approvalContext);
+                if (rejection is not null)
+                {
+                    return Results.Json(CreateTargetApprovalFailurePayload(frozenConfig, frozenTable, plan,
+                            snapshot.Version, rejection),
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+
+                // The recovery journal is mandatory for this operation: a state store without the
+                // append-only ledger cannot prove that no unfinished work exists on the target.
+                if (stateStore is not IRecoveryStore journal)
+                {
+                    return Conflict("durable_state_required");
+                }
+
+                // One creation-specific gate inside the already held target lock. It composes the
+                // read-only recovery inventory (same mapping, cross-mapping same target and only
+                // other targets filtered), the optional target readiness probe and the unified
+                // preflight evaluator. No SQLite write transaction is open and no second target
+                // lock is acquired here.
+                var provider = gateRegistry.Resolve("sink", PlanCompiler.TargetId(frozenConfig, frozenTable));
+                var binding = CreateTargetPlanBinding(frozenConfig, frozenTable, registry,
+                    transforms?.OutputSchema.Fingerprint);
+                var preflight = await SyncExecutionGate.EvaluateBeforeOperationAsync(new SyncExecutionGateRequest
+                {
+                    Config = frozenConfig,
+                    Input = frozenTable,
+                    Output = output,
+                    SourceSchema = schema,
+                    OutputSchema = outputSchema,
+                    TrustedBinding = trusted,
+                    PlanBinding = binding,
+                    Provider = provider,
+                    Journal = journal,
+                    Operation = PreflightOperation.CreateTarget,
+                    ConfigVersion = snapshot.Version,
+                    SkipSourceStrategy = true
+                }, ct);
+                if (preflight.IsBlocked ||
+                    !preflight.AllowedActions.Contains("create_target", StringComparer.Ordinal))
+                {
+                    return Results.Json(CreateTargetFailurePayload(frozenConfig, frozenTable, plan,
+                        snapshot.Version, preflight), statusCode: StatusCodes.Status409Conflict);
+                }
+
+                // The probe/gate is read-only and may take time. Recheck the configuration snapshot
+                // and consume the approval atomically immediately before the only mutating call:
+                // even a concurrent double-click, a replay or an exception from the DDL call can
+                // never authorize a second create with the same token.
+                if (configStore.Snapshot.Version != snapshot.Version)
+                {
+                    return Results.Json(CreateTargetApprovalFailurePayload(frozenConfig, frozenTable, plan,
+                        snapshot.Version, CreateTargetApprovalCodes.ConfigChanged),
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+
+                if (!approvalStore.TryConsume(request.Token))
+                {
+                    var code = approvalStore.Validate(request.Token, approvalContext) ??
+                               CreateTargetApprovalCodes.Replayed;
+                    return Results.Json(CreateTargetApprovalFailurePayload(frozenConfig, frozenTable, plan,
+                        snapshot.Version, code), statusCode: StatusCodes.Status409Conflict);
+                }
+
+                await creator.CreateMissingTableAsync(frozenConfig.Doris, new SqlStatement(ddl, []), ct);
+                // A successful DDL call is not proof of readiness. Probe again immediately and
+                // expose the created/ready distinction instead of blindly reporting a ready target.
+                var (postFacts, postSupportsProbe) =
+                    await ProbeTargetReadinessAsync(dorisSink, frozenConfig.Doris, output, outputSchema, ct);
+                return Results.Json(CreateTargetCreatedPayload(frozenConfig, output, plan, snapshot.Version, postFacts,
+                    postSupportsProbe), statusCode: StatusCodes.Status200OK);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -539,7 +765,8 @@ public static partial class LetheWakeWebApp
 
         endpoints.MapGet("/api/tables/{name}/describe", async (HttpContext http, string name, CancellationToken ct) =>
         {
-            var cfg = RequestSnapshot(http).Config;
+            var snapshot = RequestSnapshot(http);
+            var cfg = snapshot.Config;
             var table = FindTable(cfg, name);
             if (table is null)
             {
@@ -553,8 +780,23 @@ public static partial class LetheWakeWebApp
                 if (cfg.DocumentV2 is null)
                 {
                     var definition = DorisSqlWriter.WriteCreateTableDdl(cfg.Doris.Database, table, schema);
-                    return Results.Ok(new { schema, dorisDdl = definition, creationToken = enableV2Edit && IsLocalEditor(http)
-                        ? CreationToken(RequestSnapshot(http).Version, definition) : null });
+                    CreateTargetApprovalIssue? issue = null;
+                    if (enableV2Edit && IsLocalEditor(http))
+                    {
+                        issue = approvalStore.Issue(CreateTargetApproval.Context(cfg.ProjectName, table,
+                            TablePlan.Create(cfg, table), snapshot.Version, definition));
+                    }
+                    string? token = issue?.Token;
+                    string? expiresAtUtc = issue is null
+                        ? null
+                        : CreateTargetApproval.FormatExpiry(issue.ExpiresAtUtc);
+                    return Results.Ok(new
+                    {
+                        schema,
+                        dorisDdl = definition,
+                        creationToken = token,
+                        creationTokenExpiresAtUtc = expiresAtUtc
+                    });
                 }
                 var ddl = Denied(cfg, table, registry, "ddl") is null ? PlanCompiler.Ddl(cfg, table, schema, registry) : null;
                 var projected = schema with
@@ -567,9 +809,30 @@ public static partial class LetheWakeWebApp
                     registry.Resolve("sink", PlanCompiler.TargetId(cfg, table)).Descriptor.Has("delete"));
                 var inputColumns = projected.Columns.Select(c => c.Name);
                 var outputColumns = transforms.OutputSchema.Columns.Select(c => c.Name);
-                return PlanCompiler.TargetId(cfg, table) == BuiltInIds.Doris
-                    ? Results.Ok(new { schema, ddl, dorisDdl = ddl, inputColumns, outputColumns, creationToken = ddl != null && enableV2Edit && IsLocalEditor(http) ? CreationToken(RequestSnapshot(http).Version, ddl) : null })
-                    : Results.Ok(new { schema, ddl, inputColumns, outputColumns });
+                if (PlanCompiler.TargetId(cfg, table) == BuiltInIds.Doris)
+                {
+                    CreateTargetApprovalIssue? issue = null;
+                    if (ddl != null && enableV2Edit && IsLocalEditor(http))
+                    {
+                        issue = approvalStore.Issue(CreateTargetApproval.Context(cfg.ProjectName, table,
+                            TablePlan.Create(cfg, table), snapshot.Version, ddl));
+                    }
+                    string? token = issue?.Token;
+                    string? expiresAtUtc = issue is null
+                        ? null
+                        : CreateTargetApproval.FormatExpiry(issue.ExpiresAtUtc);
+                    return Results.Ok(new
+                    {
+                        schema,
+                        ddl,
+                        dorisDdl = ddl,
+                        inputColumns,
+                        outputColumns,
+                        creationToken = token,
+                        creationTokenExpiresAtUtc = expiresAtUtc
+                    });
+                }
+                return Results.Ok(new { schema, ddl, inputColumns, outputColumns });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -610,7 +873,10 @@ public static partial class LetheWakeWebApp
 
             if (Denied(cfg, table, registry, "sync-full") is { } blocked) return blocked;
             var report = await engine.RunTableSyncAsync(cfg, table, SyncMode.Full, ct);
-            return Results.Ok(report);
+            if (report.Succeeded) return Results.Ok(report);
+            var failure = await DescribeFailureAsync(engine, cfg, table, report.ErrorMessage,
+                PreflightOperation.SyncFull, ct);
+            return Results.Json(ReportWithFailure(report, failure));
         });
 
         endpoints.MapPost("/api/tables/{name}/sync-inc", async (HttpContext http, string name, CancellationToken ct) =>
@@ -624,7 +890,10 @@ public static partial class LetheWakeWebApp
 
             if (Denied(cfg, table, registry, "sync-inc") is { } blocked) return blocked;
             var report = await engine.RunTableSyncAsync(cfg, table, SyncMode.Incremental, ct);
-            return Results.Ok(report);
+            if (report.Succeeded) return Results.Ok(report);
+            var failure = await DescribeFailureAsync(engine, cfg, table, report.ErrorMessage,
+                PreflightOperation.SyncIncremental, ct);
+            return Results.Json(ReportWithFailure(report, failure));
         });
 
         endpoints.MapPost("/api/tables/{name}/inspect", async (HttpContext http, string name, bool? heal, CancellationToken ct) =>
@@ -639,10 +908,15 @@ public static partial class LetheWakeWebApp
             var action = (heal ?? cfg.Inspection.AutoHealOnMismatch) ? "inspect-heal" : "inspect-readonly";
             if (Denied(cfg, table, registry, action) is { } blocked) return blocked;
             var report = await engine.RunInspectionAsync(cfg, table, heal, ct);
-            return Results.Ok(report);
+            var failed = !report.Succeeded || report.ColdReport?.Succeeded == false;
+            if (!failed) return Results.Ok(report);
+            var failing = report.Succeeded ? report.ColdReport! : report;
+            var operation = action == "inspect-heal" ? PreflightOperation.InspectAutoHeal : PreflightOperation.InspectReadOnly;
+            var failure = await DescribeFailureAsync(engine, cfg, table, failing.ErrorMessage, operation, ct);
+            return Results.Json(ReportWithFailure(report, failure));
         });
 
-        endpoints.MapPost("/api/tables/{name}/heal-partition/{day}", async (HttpContext http, string name, string day, CancellationToken ct) =>
+        async Task<IResult> RebuildPartitionAsync(HttpContext http, string name, string day, CancellationToken ct)
         {
             var cfg = RequestSnapshot(http).Config;
             var table = FindTable(cfg, name);
@@ -658,7 +932,42 @@ public static partial class LetheWakeWebApp
 
             if (Denied(cfg, table, registry, "heal-partition") is { } blocked) return blocked;
             var report = await engine.RebuildPartitionAsync(cfg, table, partitionDay, ct);
-            return Results.Ok(report);
+            if (report.Succeeded) return Results.Ok(report);
+            var failure = await DescribeFailureAsync(engine, cfg, table, report.ErrorMessage,
+                PreflightOperation.RebuildPartition, ct);
+            return Results.Json(ReportWithFailure(report, failure));
+        }
+
+        endpoints.MapPost("/api/tables/{name}/heal-partition/{day}", (HttpContext http, string name, string day, CancellationToken ct) =>
+            RebuildPartitionAsync(http, name, day, ct));
+        // Same guarded operation under the canonical rebuild name. The legacy path above stays
+        // byte-for-byte compatible with existing callers and with the frozen route inventory.
+        endpoints.MapPost("/api/tables/{name}/rebuild-partition/{day}", (HttpContext http, string name, string day, CancellationToken ct) =>
+            RebuildPartitionAsync(http, name, day, ct));
+        endpoints.MapPost("/api/tables/{name}/rebuild-partition", async (HttpContext http, string name, CancellationToken ct) =>
+        {
+            var day = http.Request.Query["day"].ToString();
+            if (string.IsNullOrWhiteSpace(day) && http.Request.HasJsonContentType())
+            {
+                try
+                {
+                    using var document = await JsonDocument.ParseAsync(http.Request.Body, cancellationToken: ct);
+                    if (document.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        if (document.RootElement.TryGetProperty("day", out var value) && value.ValueKind == JsonValueKind.String)
+                            day = value.GetString() ?? "";
+                        else if (document.RootElement.TryGetProperty("partitionDay", out var partitionDay) &&
+                                 partitionDay.ValueKind == JsonValueKind.String)
+                            day = partitionDay.GetString() ?? "";
+                    }
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { error = "Invalid partition day format. Expected YYYY-MM-DD." });
+                }
+            }
+
+            return await RebuildPartitionAsync(http, name, day, ct);
         });
 
         endpoints.MapPost("/api/tables/{name}/refresh-mv", async (HttpContext http, string name, CancellationToken ct) =>
@@ -708,6 +1017,25 @@ public static partial class LetheWakeWebApp
             TaskSummary Summarize(string key, params object[] values) => new(
                 Messages.Format(language, key, values), key,
                 values.Select(value => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty).ToArray());
+            async Task<string> TaskFailureAsync(TableSyncConfig table, string? errorMessage,
+                PreflightOperation operation, CancellationToken ct)
+            {
+                var detail = await DescribeFailureAsync(engine, cfg, table, errorMessage, operation, ct);
+                if (detail is null)
+                {
+                    return $"{table.Name}: {errorMessage}";
+                }
+
+                HostFailureMessage? localized = null;
+                if (detail.Messages is not null)
+                {
+                    detail.Messages.TryGetValue(language == AppLanguage.ZhCn ? "zh-CN" : "en-US", out localized);
+                }
+                var reason = localized?.Reason ?? detail.Reason ?? string.Empty;
+                var next = localized?.NextStep ?? detail.NextStep ?? string.Empty;
+                return $"{table.Name}: {errorMessage} [targetTable={table.TargetTable}; nextStepCode={detail.NextStepCode ?? "-"}] {reason} {next}"
+                    .TrimEnd();
+            }
 
             if (action is "wide-run" or "wide-deploy" or "wide-recreate")
             {
@@ -767,7 +1095,8 @@ public static partial class LetheWakeWebApp
                             totalLoaded += report.RowsLoaded;
                             if (!report.Succeeded)
                             {
-                                failed.Add($"{table.Name}: {report.ErrorMessage}");
+                                failed.Add(await TaskFailureAsync(table, report.ErrorMessage,
+                                    mode == SyncMode.Full ? PreflightOperation.SyncFull : PreflightOperation.SyncIncremental, ct));
                             }
                         }
 
@@ -802,7 +1131,9 @@ public static partial class LetheWakeWebApp
                             totalVerified += (report.VerifiedPartitions?.Count ?? 0) + (report.ColdReport?.VerifiedPartitions?.Count ?? 0);
                             if (!report.Succeeded || report.ColdReport?.Succeeded == false)
                             {
-                                failed.Add($"{table.Name}: {report.ErrorMessage ?? report.ColdReport?.ErrorMessage}");
+                                var errorMessage = report.Succeeded ? report.ColdReport?.ErrorMessage : report.ErrorMessage;
+                                failed.Add(await TaskFailureAsync(table, errorMessage,
+                                    autoHeal ? PreflightOperation.InspectAutoHeal : PreflightOperation.InspectReadOnly, ct));
                             }
                         }
 
@@ -830,7 +1161,8 @@ public static partial class LetheWakeWebApp
                         var report = await engine.RebuildPartitionAsync(cfg, table, day, ct);
                         if (!report.Succeeded)
                         {
-                            throw new InvalidOperationException(report.ErrorMessage ?? "Rebuild failed.");
+                            throw new InvalidOperationException(await TaskFailureAsync(table,
+                                report.ErrorMessage ?? "Rebuild failed.", PreflightOperation.RebuildPartition, ct));
                         }
 
                         return Summarize("web.flow.repairSummary", day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), report.RowsLoaded.ToString("N0", CultureInfo.InvariantCulture));
@@ -1127,7 +1459,47 @@ public static partial class LetheWakeWebApp
             var rows = await stateStore.GetRecentWideTableReportsAsync(name, Math.Clamp(limit ?? 50, 1, 200), ct);
             return Results.Ok(rows);
         });
+
+        // W3 zero-conflict registration: the collector is created once through the 07 hook (no-op when
+        // that package is not integrated) and attached only when the engine has none yet.
+        IRunDiagnosticsCollector? runDiagnostics = (engine as SyncEngineService)?.RunDiagnostics;
+        CreateW3RunDiagnostics(timeProvider, ref runDiagnostics);
+        if (engine is SyncEngineService syncEngine)
+        {
+            syncEngine.AttachRunDiagnostics(runDiagnostics);
+            runDiagnostics = syncEngine.RunDiagnostics;
+        }
+
+        var w3Context = new WebApiRegistrationContext(
+            endpoints,
+            configStore,
+            taskManager,
+            engine,
+            stateStore,
+            registry,
+            gateRegistry,
+            sourceAdapters,
+            dorisSink,
+            timeProvider,
+            enableV2Edit,
+            runDiagnostics,
+            RequestSnapshot,
+            log);
+        MapW3PreflightApi(w3Context);
+        MapW3MappingApi(w3Context);
+        MapW3RecoveryApi(w3Context);
+        MapW3DiagnosticsApi(w3Context);
+        MapW3ConsoleApi(w3Context);
     }
+
+    // W3 per-package registration hooks. No accessibility modifier keeps them optional (the compiler
+    // removes the calls when a package is not integrated), so any subset of packages compiles.
+    static partial void CreateW3RunDiagnostics(TimeProvider? timeProvider, ref IRunDiagnosticsCollector? collector);
+    static partial void MapW3PreflightApi(WebApiRegistrationContext ctx);
+    static partial void MapW3MappingApi(WebApiRegistrationContext ctx);
+    static partial void MapW3RecoveryApi(WebApiRegistrationContext ctx);
+    static partial void MapW3DiagnosticsApi(WebApiRegistrationContext ctx);
+    static partial void MapW3ConsoleApi(WebApiRegistrationContext ctx);
 
     public static IReadOnlyList<ISourceAdapter> BuildCompiledAdapters(out IReadOnlyList<string> names)
     {
@@ -1223,6 +1595,23 @@ public static partial class LetheWakeWebApp
     public sealed record CreateDestinationRequest(bool Confirmed, string Token);
     public sealed record ConfirmScriptRequest(string MappingHash, bool ConfirmedApplied);
 }
+
+/// <summary>Frozen W3 registration surface shared by the per-package Web API partial hooks.</summary>
+internal sealed record WebApiRegistrationContext(
+    IEndpointRouteBuilder Endpoints,
+    ConfigDocumentStore ConfigStore,
+    WebTaskManager TaskManager,
+    ISyncEngineService Engine,
+    IStateStore StateStore,
+    IConnectorRegistry Registry,
+    IConnectorRegistry GateRegistry,
+    IReadOnlyList<ISourceAdapter> SourceAdapters,
+    IDorisSink? DorisSink,
+    TimeProvider? TimeProvider,
+    bool EnableV2Edit,
+    IRunDiagnosticsCollector? RunDiagnostics,
+    Func<HttpContext, HostConfiguration> RequestSnapshot,
+    IDiagnosticLog? Log);
 
 internal static class Program
 {

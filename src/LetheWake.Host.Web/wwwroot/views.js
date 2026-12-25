@@ -1,6 +1,6 @@
 import { $, esc, t, state, patch, flow, same, findNamed, fmtNumber, fmtTime } from './ui.js';
 import { icon, lineage } from './visuals.js';
-import { awaitingRefresh, materializedViewState, inspectionKind, needsFull, primarySync, setupStep, taskCovers } from './model.js';
+import { awaitingRefresh, batchSummary, materializedViewState, inspectionKind, needsFull, primarySync, setupStep, taskCovers } from './model.js';
 import { renderDetailTab } from './detail-tabs.js';
 import { actionReason, wideReason, canEdit, pluginText, v2, connections, localized } from './plugins.js';
 
@@ -83,14 +83,51 @@ function inspectionBadge(row) {
   return badge(style, tr(kind === 'issue' ? 'diff' : kind === 'unknown' ? 'noInspection' : kind));
 }
 
+// Every summary surface reads the same evidence-classified batchSummary. Pending review
+// batches include unknown (never add unknown again), verified rows stay null when unknown,
+// archived is the local ledger stage and pending operations are shown by their own name.
+function summaryBadges(summary) {
+  const parts = [];
+  const pending = summary.pendingReviewCount ?? 0;
+  const verified = summary.verifiedCount ?? 0;
+  const archived = Number.isFinite(summary.archivedCount) ? summary.archivedCount : 0;
+  if (pending) {
+    const text =
+      verified && summary.verifiedRows !== null && summary.verifiedRows !== undefined
+        ? t('web.recovery.summary.pendingVerifiedRowsBadge', fmtNumber(pending), fmtNumber(verified), fmtNumber(summary.verifiedRows))
+        : verified
+          ? t('web.recovery.summary.pendingVerifiedBadge', fmtNumber(pending), fmtNumber(verified))
+          : t('web.recovery.summary.pendingOnlyBadge', fmtNumber(pending));
+    parts.push(badge('review', text));
+  }
+  if (summary.pendingOperationCount) {
+    parts.push(badge('review', t('web.recovery.summary.operationsBadge', fmtNumber(summary.pendingOperationCount))));
+  }
+  if (!pending && !summary.pendingOperationCount && verified) {
+    const text =
+      summary.verifiedRows !== null && summary.verifiedRows !== undefined
+        ? t('web.recovery.summary.verifiedRowsBadge', fmtNumber(verified), fmtNumber(summary.verifiedRows))
+        : summary.verifiedRowsUnknownCount > 0
+          ? t('web.recovery.summary.verifiedRowsBadgeAtLeast', fmtNumber(verified), fmtNumber(summary.verifiedRowsKnown))
+          : t('web.recovery.summary.verifiedRowsBadgeUnknown', fmtNumber(verified));
+    parts.push(badge('ok', text));
+  }
+  if (verified > archived) {
+    parts.push(badge('idle', t('web.recovery.summary.archivedBadge', fmtNumber(verified - archived))));
+  }
+  return parts;
+}
+
 function syncBadge(row) {
   if (running(row)) return badge('running', tr('running'));
   if (row.planValid === false) return badge('fail', t('web.host.invalid'));
-  if (row.pending?.some((op) => op.state === 'Manual')) return badge('fail', t('web.host.manual'));
-  if (awaitingRefresh(row) && row.latestSync?.succeeded !== false)
-    return badge('review', flow('refreshPending'));
-  const open = (row.openBatches?.length || 0) + (row.pending?.length || 0);
-  if (open) return badge('review', t('web.host.pending', open));
+  const summary = batchSummary(row.openBatches, row.pending, row.recoverySummary);
+  const parts = summaryBadges(summary);
+  if (summary.pendingOperationCount) {
+    if (row.pending?.some((op) => op.state === 'Manual')) parts.push(badge('fail', t('web.host.manual')));
+    if (awaitingRefresh(row) && row.latestSync?.succeeded !== false) parts.push(badge('review', flow('refreshPending')));
+  }
+  if (parts.length) return parts.join(' ');
   if (row.initialization === 'RequireFull' && !row.watermark)
     return badge('idle', t('web.host.uninitialized'));
   const report = row.latestSync;
@@ -184,8 +221,9 @@ function pipelineRow(row, home) {
   const route = `${srcName(row)} → ${row.targetTable}`;
   const error = latest?.succeeded === false;
   const inspection = inspectionKind(state.byTable.get(row.name.toLowerCase()));
+  const summary = batchSummary(row.openBatches, row.pending, row.recoverySummary);
   const status =
-    home && !['issue', 'failed'].includes(inspection) && (error || needsFull(row) || row.openBatches?.length || row.pending?.length || !canInspect(row) ||
+    home && !['issue', 'failed'].includes(inspection) && (error || needsFull(row) || summary.totalCount || summary.pendingOperationCount || !canInspect(row) ||
       inspection === 'unknown' || (running(row) && !['failed', 'issue', 'review'].includes(inspection)))
       ? syncBadge(row)
       : inspectionBadge(row);
@@ -294,6 +332,7 @@ function tableActions(row) {
   return `<button class="btn primary" id="${isFull ? 'btn-detail-full' : 'btn-detail-inc'}" data-action="${primary}" ${busy ? 'disabled' : ''}>
     ${icon(busy ? 'status-running' : isFull ? 'database' : 'sync')}${esc(busy ? tr('running') : syncLabel)}</button>
     ${inspect ? `<button class="btn" id="btn-detail-inspect" data-action="inspect-readonly">${icon('inspect')}${esc(flow('readOnly'))}</button>` : ''}
+    <button class="btn" id="btn-detail-preflight" data-action="preflight">${icon('eye')}${esc(tr('preflight'))}</button>
     ${menu('btn-detail-more', tr('more'), items)}`;
 }
 
@@ -351,13 +390,14 @@ export async function renderDetails({ force = false } = {}) {
     ? row.description || kindLabel(row)
     : `${srcName(row)} → ${row.targetName || state.overview?.dorisDatabase || 'Doris'}.${row.targetTable}`;
   const showInspection = !wide && (canInspect(row) || state.byTable.has(row.name.toLowerCase()) || route.tab === 'inspections');
+  const replicaTab = !wide && route.tab === 'replica';
   const health = (key, badge) => `<span class="health-pair"><span class="small">${tr(key)}</span>${badge}</span>`;
   const title = `${back}<div class="head detail-head">
     <div class="title-stack">
-      <div class="cap"><h1>${esc(row.name)}</h1>${wide ? wideBadge(row) : health('sync', syncBadge(row)) + (showInspection ? health('inspect', inspectionBadge(row)) : '')}</div>
-      <p class="small mono">${esc(desc)}</p>
-      ${wide ? '' : `<p class="small">${esc(kindName(row))} · ${esc(strategyName(row))}</p>`}
-    </div><div class="actions">${wide ? wideActions(row) : tableActions(row)}</div>
+      <div class="cap"><h1>${esc(row.name)}</h1>${replicaTab ? '' : wide ? wideBadge(row) : health('sync', syncBadge(row)) + (showInspection ? health('inspect', inspectionBadge(row)) : '')}</div>
+      <p class="small mono">${esc(replicaTab ? kindName(row) + ' · ' + srcName(row) : desc)}</p>
+      ${wide || replicaTab ? '' : `<p class="small">${esc(kindName(row))} · ${esc(strategyName(row))}</p>`}
+    </div><div class="actions">${replicaTab ? '' : wide ? wideActions(row) : tableActions(row)}</div>
   </div>${wide ? graph(row) : ''}`;
   patch($('detail-header'), title);
   {
@@ -365,17 +405,22 @@ export async function renderDetails({ force = false } = {}) {
     for (const button of $('detail-header').querySelectorAll('[data-action]')) {
       const key = button.dataset.action;
       const reason = key === 'edit' ? ((!canEdit() || row.readOnly) ? pluginText('readonly') :
-        wide ? wideReason(row, 'wide-deploy') : null) : wide ? wideReason(row, key) :
+        wide ? wideReason(row, 'wide-deploy') : null) : key === 'preflight' ? null : wide ? wideReason(row, key) :
         key === 'overview' ? null : actionReason(row, key === 'heal-day' ? 'heal-partition' : key);
-      const blocking = busy && key !== 'overview' && key !== 'doris-status' ? flow('busy') : reason;
+      // Preflight is read-only, so a running transfer must not hide it; other writes stay blocked while busy.
+      const blocking = busy && key !== 'overview' && key !== 'doris-status' && key !== 'preflight' ? flow('busy') : reason;
       button.disabled = Boolean(blocking);
       button.title = blocking || '';
     }
   }
   $('detail-tabs').setAttribute('aria-label', tr('detailTabs'));
+  const replica = !wide && state.messages['web.ui.replica'] &&
+    ['oracle', 'lethewake.oracle'].includes(row.sourceKind?.toLowerCase()) &&
+    (!row.targetProviderId || row.targetProviderId === 'lethewake.doris');
   const tabs = wide
     ? { preview: 'widePreview', runs: 'history', sql: 'sql' }
-    : { runs: 'history', ...(showInspection ? { inspections: 'inspect' } : {}), schema: 'schema', preview: 'preview' };
+    : { runs: 'history', ...(showInspection ? { inspections: 'inspect' } : {}), mapping: 'mapping', recovery: 'recovery',
+        ...(replica ? { replica: 'replica' } : {}), ...(state.messages['web.ui.audit'] ? { audit: 'audit' } : {}), schema: 'schema', preview: 'preview' };
   patch(
     $('detail-tabs'),
     Object.entries(tabs)

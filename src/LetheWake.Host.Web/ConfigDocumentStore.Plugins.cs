@@ -91,7 +91,43 @@ public sealed partial class ConfigDocumentStore
         if (role is not ("source" or "sink") || old is not null && !role.Equals(old.Text("Role"), StringComparison.OrdinalIgnoreCase) ||
             changes.At("Name") is not null && changes.Text("Name") != name) throw new ArgumentException("connection_identity_invalid");
         var item = old ?? new JsonObject();
-        PluginOptions.Merge(registry, role, item, changes);
+        // CompressionMode is an append-only option of the built-in Doris target. Older plugin
+        // descriptors do not declare it, so carry it outside their strict Options whitelist while
+        // still validating the value and keeping every existing unknown V2 option intact.
+        JsonObject effective = changes;
+        JsonNode? compressionMode = null;
+        bool replaceCompressionMode = false;
+        if (role == "sink" &&
+            (old?.Text("ProviderId") ?? changes.Text("ProviderId")) == BuiltInIds.Doris &&
+            changes.At("Options") is JsonObject options &&
+            options.Any(kv => kv.Key.Equals("CompressionMode", StringComparison.OrdinalIgnoreCase)))
+        {
+            effective = changes.DeepClone().AsObject()!;
+            var clonedOptions = effective.At("Options")!.AsObject();
+            var modeKey = clonedOptions.Key("CompressionMode");
+            compressionMode = clonedOptions[modeKey]?.DeepClone();
+            if (compressionMode is not null &&
+                (compressionMode is not JsonValue value || !value.TryGetValue<string>(out var text) ||
+                 text is not ("Auto" or "Explicit")))
+                throw new ArgumentException("plugin_option_invalid");
+            clonedOptions.Remove(modeKey);
+            replaceCompressionMode = true;
+        }
+        PluginOptions.Merge(registry, role, item, effective);
+        if (replaceCompressionMode)
+        {
+            var targetOptions = item.At("Options")!.AsObject();
+            var modeKey = targetOptions.Key("CompressionMode");
+            if (compressionMode is null) targetOptions.Remove(modeKey);
+            else targetOptions[modeKey] = compressionMode;
+        }
+        else if (old is null && role == "sink" && item.Text("ProviderId") == BuiltInIds.Doris &&
+                 item.At("Options") is JsonObject createdOptions)
+        {
+            // Any genuine creation path (manager add, guided setup or copy/new) defaults to
+            // Auto even when the legacy connection API did not send a mode field.
+            createdOptions["CompressionMode"] = "Auto";
+        }
         item.Set("Role", role);
         if (changes.At("InstanceId") is not null) item.Set("InstanceId", changes.Text("InstanceId"));
         if (string.IsNullOrWhiteSpace(item.Text("InstanceId")) && !item.Text("ProviderId").StartsWith("lethewake.", StringComparison.Ordinal))

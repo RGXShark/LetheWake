@@ -60,14 +60,42 @@ public static class ConfigDocument
     }
 
     public static string Serialize(LetheWakeConfig config) =>
-        (config.DocumentV2 ?? config.DocumentV1 ?? JsonSerializer.SerializeToNode(config, Options)!)
+        (config.DocumentV2 ?? config.DocumentV1 ?? Typed(config))
             .ToJsonString(new JsonSerializerOptions(Options) { WriteIndented = true });
 
     private static readonly string[] s_objectSections =
         ["Limits", "Inspection", "Alerts", "Logging", "Watchdog", "Doris"];
 
-    private static JsonObject Typed(LetheWakeConfig config) =>
-        JsonSerializer.SerializeToNode(config, Options)!.AsObject();
+    private static JsonObject Typed(LetheWakeConfig config)
+    {
+        var root = JsonSerializer.SerializeToNode(config, Options)!.AsObject();
+        if (At(root, "Doris") is JsonObject doris && At(doris, "CompressionMode") is null)
+        {
+            // CompressionMode is append-only: null is the historical explicit behaviour and
+            // must not introduce a new JSON property when a model is serialized or migrated.
+            // KnownKeys still uses the raw typed shape so an explicit "CompressionMode": null in
+            // an existing V1 document remains a known property.
+            RemoveAt(doris, "CompressionMode");
+        }
+
+        if (At(root, "Tables") is JsonArray tables)
+        {
+            foreach (var item in tables)
+            {
+                if (item is JsonObject table &&
+                    (At(table, "MappingOverrides") is null or JsonArray { Count: 0 }))
+                {
+                    // MappingOverrides is append-only: an empty list is the historical behaviour and
+                    // must not introduce a new JSON property when a typed model is serialized or
+                    // migrated. KnownKeys still includes the raw typed property so an explicit value
+                    // in an existing V1 document remains a known field.
+                    RemoveAt(table, "MappingOverrides");
+                }
+            }
+        }
+
+        return root;
+    }
 
     private static JsonObject NewObject() => new(new JsonNodeOptions { PropertyNameCaseInsensitive = true });
 
@@ -585,7 +613,7 @@ public static class ConfigDocument
             || !string.IsNullOrEmpty(config.Doris.Password) || !string.IsNullOrEmpty(config.Alerts.WebhookUrl)
             || !string.IsNullOrEmpty(config.Watchdog.DeadMansSwitchUrl))
             throw new InvalidOperationException("migration_env_required");
-        var root = JsonSerializer.SerializeToNode(config, Options)!.AsObject();
+        var root = Typed(config);
         root["FormatVersion"] = 2;
         root["StateDbPath"] = Path.GetFullPath(config.StateDbPath);
         if (!string.IsNullOrWhiteSpace(config.Logging.LogDirectory))
@@ -745,6 +773,12 @@ internal static class ConfigV2Reader
                 };
             }).ToList() ?? [];
             var table = obj.Deserialize<TableSyncConfig>(ConfigDocument.Options)!;
+            // V2 Pipelines[i].MappingOverrides is read by the same typed projection as V1 Tables[i].
+            // A JSON null is normalized to the append-only empty default so hashing never sees a null list.
+            if (table.MappingOverrides is null)
+            {
+                table = table with { MappingOverrides = [] };
+            }
             result.Tables.Add(table with
             {
                 PipelineId = Required(obj, "PipelineId"), SourceName = src, TargetName = target,

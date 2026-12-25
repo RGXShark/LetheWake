@@ -47,6 +47,10 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
             await conn.OpenAsync(ct);
             await using var pragma = new SqliteCommand(SqliteSqlWriter.BusyTimeout, conn);
             await pragma.ExecuteNonQueryAsync(ct);
+            // The W1 write fence triggers ask this connection-local function for permission. A pre-W1
+            // host never registers it, so its INSERT/UPDATE/DELETE on a migrated database fails at the
+            // SQLite layer (reads keep working). Only connections opened by this class authorize writes.
+            conn.CreateFunction(SqliteSqlWriter.WriteFenceFunction, static () => 1L);
             return conn;
         }
         catch
@@ -101,7 +105,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
 
     public Task InitializeAsync(CancellationToken ct) => WithWriteGateAsync(async () =>
     {
-        const string ddl = SqliteSqlWriter.Schema + SqliteSqlWriter.RecoverySchema;
+        const string ddl = SqliteSqlWriter.Schema + SqliteSqlWriter.RecoverySchema + VerificationStateSqlWriter.Schema;
 
         await using var conn = await OpenConnectionAsync(ct);
         using var tx = conn.BeginTransaction(deferred: false);
@@ -109,6 +113,8 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
         await cmd.ExecuteNonQueryAsync(ct);
 
         await EnsureSchemaFingerprintColumnAsync(conn, tx, ct);
+        await EnsureEvidenceSchemaAsync(conn, tx, ct);
+        ct.ThrowIfCancellationRequested();
         tx.Commit();
     }, ct);
 
@@ -206,7 +212,8 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
             {
                 RowsSkippedByTransform = reader.IsDBNull(10) ? 0 : reader.GetInt64(10),
                 RowsEmitted = reader.IsDBNull(11) ? reader.GetInt64(5) : reader.GetInt64(11),
-                DecisionDigest = reader.IsDBNull(12) ? null : reader.GetString(12)
+                DecisionDigest = reader.IsDBNull(12) ? null : reader.GetString(12),
+                Verification = reader.IsDBNull(13) ? null : Decode<VerificationOutcome>(reader.GetString(13))
             });
         }
 
@@ -287,6 +294,7 @@ public sealed partial class SqliteStateStore : IStateStore, IRecoveryStore
     private static async Task WriteReportAsync(SqliteConnection conn, SqliteTransaction? tx, SyncRunReport report, CancellationToken ct)
     {
         await using var cmd = new SqliteCommand(SqliteSqlWriter.WriteReport, conn, tx);
+        cmd.Parameters.AddWithValue("$verification", report.Verification == null ? DBNull.Value : JsonSerializer.Serialize(report.Verification));
         cmd.Parameters.AddWithValue("$skipped", report.RowsSkippedByTransform);
         cmd.Parameters.AddWithValue("$emitted", report.RowsEmitted);
         cmd.Parameters.AddWithValue("$decision", (object?)report.DecisionDigest ?? DBNull.Value);

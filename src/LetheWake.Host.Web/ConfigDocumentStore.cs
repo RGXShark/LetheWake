@@ -78,6 +78,7 @@ public sealed partial class ConfigDocumentStore
                 Username = !string.IsNullOrWhiteSpace(cfg.Doris.UsernameEnv) ? $"${cfg.Doris.UsernameEnv}" : cfg.Doris.Username,
                 PasswordMode = !string.IsNullOrWhiteSpace(cfg.Doris.PasswordEnv) ? $"ENV:{cfg.Doris.PasswordEnv}" : (string.IsNullOrEmpty(cfg.Doris.Password) ? "Empty" : "Inline (masked)"),
                 Compression = cfg.Doris.Compression.ToString(),
+                CompressionMode = cfg.Doris.CompressionMode?.ToString(),
                 cfg.Doris.MaxRetries,
                 cfg.Doris.HttpTimeoutSeconds
             },

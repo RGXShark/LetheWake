@@ -41,6 +41,15 @@
   color: var(--warn);
 }
 
+.ops-task-toolbar {
+  justify-content: flex-end;
+  margin: -4px 0 6px;
+}
+
+.ops-task-toolbar .btn {
+  margin-left: auto;
+}
+
 .ops-task {
   display: grid;
   gap: 8px;

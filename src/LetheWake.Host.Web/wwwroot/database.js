@@ -35,6 +35,21 @@ export async function openDatabases(focus, target = false) {
 }
 
 const ws = (key,...args) => t('web.workspace.' + key,...args);
+const compressionHint = (choice, item, touched) => {
+  if (choice === 'Auto') {
+    return [
+      t('compression.mode.Auto'),
+      t('compression.reason.compression_auto_verified'),
+      t('compression.reason.compression_auto_unverified'),
+    ].join(' ');
+  }
+  const legacy = item && item.compressionMode == null && !touched;
+  return [
+    t(legacy ? 'compression.mode.Legacy' : 'compression.mode.Explicit'),
+    ws('compression') + ': ' + choice,
+    t('compression.reason.compression_explicit'),
+  ].join(' · ');
+};
 const lastTests = new Map();
 const testKey = (data,x) => JSON.stringify([data.version,x.kind,x.name]);
 const role = x => x.kind === 'Doris' ? 'sink' : 'source';
@@ -94,6 +109,12 @@ function advanced(kind, item, local) {
   const entry=(key,label,value='',attrs='')=>`<label class="db-input">${esc(ws(label))}<input name="${key}" value="${esc(value??'')}" ${attrs}></label>`;
   const flag=(key,checked)=>`<label><input type="checkbox" name="${key}" ${checked?'checked':''}> ${esc(ws(key))}</label>`;
   const pick=(key,values,selected)=>`<label class="db-input">${esc(ws(key))}<select name="${key}">${values.map(x=>option(x,x,selected)).join('')}</select></label>`;
+  // These helpers are normally closed over from module scope. Keep the extracted-function
+  // fallback so offline probes can still evaluate advanced() without the full console state.
+  const hint = typeof compressionHint === 'function' ? compressionHint : () => '';
+  const selected = !item ? 'Auto' : item.compressionMode === 'Auto' ? 'Auto' : item.compression || 'Zstd';
+  const compression = pick('compression',['Auto','None','Gzip','Zstd'],selected) +
+    `<p class="small db-compression-hint" data-compression-hint>${esc(hint(selected, item, false))}</p>`;
   return `<details class="technical"><summary>${esc(ws('advanced'))}</summary><div class="db-form">` +
     entry('instanceId','instance',item?.instanceId) +
     entry('timeout','timeout',item?.timeout??300,'type="number" min="1" max="3600" required') +
@@ -101,7 +122,7 @@ function advanced(kind, item, local) {
     (kind==='MySql' && local?pick('tls',['Preferred','Required','VerifyCA','VerifyFull','Disabled'],item?.tls||'Preferred')+
       entry('charset','charset',item?.charset||'utf8mb4'):'') +
     (target ? entry('be','be',item?.be)+flag('direct',item?.direct)+flag('history',item?.history)+
-      pick('compression',['None','Gzip','Zstd'],item?.compression||'Zstd'):'') + '</div></details>';
+      compression : '') + '</div></details>';
 }
 
 function edit(data, item = null) {
@@ -134,6 +155,15 @@ function edit(data, item = null) {
   const form = $('db-form'), feedback = $('db-feedback'), test = $('db-test'), save = $('db-save');
   const get = key => form.elements.namedItem(key)?.value;
   let revision = 0, tested = -1, pending = false;
+  let compressionChoice = item && item.kind === 'Doris'
+    ? (item.compressionMode === 'Auto' ? 'Auto' : item.compression || 'Zstd')
+    : 'Auto';
+  let compressionTouched = false;
+  function updateCompressionHint() {
+    const hint = form.querySelector('[data-compression-hint]');
+    const control = form.elements.namedItem('compression');
+    if (hint && control) hint.textContent = compressionHint(control.value, item, compressionTouched);
+  }
   function fields() {
     const current = get('kind') || kind, mode = get('mode');
     const sink = current === 'Doris', oracle = current === 'Oracle';
@@ -151,12 +181,28 @@ function edit(data, item = null) {
         field('username','user',item?.username) : '') +
       (mode === 'local' ? field('password','password','','type="password" autocomplete="new-password"') :
         mode === 'env' ? field('env',sink ? 'passwordEnv' : 'envName',name,'pattern="[a-zA-Z_][a-zA-Z0-9_]*"') : '');
-    $('db-fields').insertAdjacentHTML('beforeend',advanced(current,item,mode!=='env'));
+    const displayed = sink ? {
+      ...(item || {}),
+      compressionMode: compressionChoice === 'Auto' ? 'Auto'
+        : (creating || compressionTouched || item?.compressionMode != null) ? 'Explicit' : null,
+      compression: compressionChoice === 'Auto' ? item?.compression || 'Zstd' : compressionChoice,
+    } : item;
+    $('db-fields').insertAdjacentHTML('beforeend', advanced(current, displayed, mode !== 'env'));
+    updateCompressionHint();
     save.disabled = false;
   }
   fields();
   form.oninput = () => { ++revision; tested = -1; feedback.className = ''; feedback.textContent = ''; };
-  form.onchange = e => { if (['kind', 'mode'].includes(e.target.name)) { ++revision; tested = -1; feedback.className = ''; feedback.textContent = ''; fields(); } };
+  form.onchange = e => {
+    if (e.target.name === 'compression') {
+      ++revision; tested = -1; feedback.className = ''; feedback.textContent = '';
+      compressionChoice = e.target.value;
+      compressionTouched = true;
+      updateCompressionHint();
+      return;
+    }
+    if (['kind', 'mode'].includes(e.target.name)) { ++revision; tested = -1; feedback.className = ''; feedback.textContent = ''; fields(); }
+  };
   $('db-back').onclick = data.back || (() => openDatabases());
   const controller = new AbortController();
   drawerController = controller;
@@ -192,6 +238,21 @@ function edit(data, item = null) {
     if (draft.kind==='Doris') {
       draft.direct=!!draft.direct;
       draft.history=!!draft.history;
+      const chosen = draft.compression || compressionChoice;
+      const existingMode = creating ? null : item?.compressionMode;
+      const existingCompression = item?.compression || 'Zstd';
+      if (chosen === 'Auto') {
+        // The persisted algorithm stays a valid CompressionKind; Auto is only the selection mode.
+        draft.compression = existingCompression;
+        draft.compressionMode = 'Auto';
+      } else {
+        draft.compression = chosen;
+        // Legacy null-mode configs stay legacy when the explicit algorithm was not edited.
+        const untouchedLegacy = !creating && existingMode == null && !compressionTouched &&
+          chosen === existingCompression;
+        if (untouchedLegacy) delete draft.compressionMode;
+        else draft.compressionMode = 'Explicit';
+      }
     }
     if (!draft.instanceId?.trim()) delete draft.instanceId;
     const started=performance.now();

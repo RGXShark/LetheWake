@@ -1,4 +1,4 @@
-import { $, t, flow, esc, api, toast, openDrawer, state, fmtTime, fmtDuration, taskSummary } from './ui.js';
+import { $, t, flow, esc, api, toast, openDrawer, closeDrawer, state, fmtTime, fmtDuration, taskSummary } from './ui.js';
 import { refreshRequested } from './model.js';
 import { icon } from './visuals.js';
 import { pluginConfig, pluginText, v2 } from './plugins.js';
@@ -11,6 +11,11 @@ let drawerLanguage;
 let refreshLogs;
 
 const taskLabels = {
+  compare: 'web.audit.compare',
+  'replica-rebuild': 'web.replica.rebuild',
+  'replica-refresh': 'web.replica.refresh',
+  'replica-publish': 'web.replica.publish',
+  'replica-rollback': 'web.replica.rollback',
   'sync-inc': 'web.btn.sync_inc',
   'sync-full': 'web.btn.sync_full',
   'inspect-readonly': 'web.btn.inspect_readonly',
@@ -39,6 +44,20 @@ function daemonLabel(status) {
 }
 
 export const taskTitle = task => taskLabels[task.action] ? t(taskLabels[task.action]) : task.action;
+
+// W3-07 owns the diagnostics drawer. Importing it lazily keeps the task drawer working
+// against hosts that only ship the earlier console assets.
+async function openW3Diagnostics(options = {}) {
+  const module = await import('./diagnostics.js').catch(() => null);
+  if (!module || typeof module.openDiagnosticsDrawer !== 'function') {
+    toast(t('web.ui.diagnosticsUnavailable'), 'info');
+    return null;
+  }
+  return module.openDiagnosticsDrawer({
+    projectName: state.overview?.projectName || state.config?.projectName || '',
+    ...options,
+  });
+}
 
 function taskMarkup(task) {
   const running = task.status === 'Running';
@@ -71,6 +90,10 @@ function taskMarkup(task) {
           ${icon('stop', 14)}${esc(t('web.btn.cancel_task'))}</button>`
             : ''
         }
+        ${task.runId
+          ? `<button class="btn sm ghost" data-w3-diagnostics="${esc(task.runId)}"
+              title="${esc(t('web.ui.diagnostics'))}">${icon('activity', 14)}${esc(t('web.ui.diagnostics'))}</button>`
+          : ''}
       </div>
       ${summary ? `<div class="ops-result ${task.errorMessage ? 'ops-error' : ''}">${esc(summary)}</div>` : ''}
     </article>`;
@@ -110,9 +133,33 @@ function updateTasks() {
 
 export function openTasks() {
   drawerLanguage = state.lang;
-  openDrawer({ title: t('web.tasks.title'), kind: 'tasks', body: '<div id="ops-tasks"></div>' });
+  openDrawer({
+    title: t('web.tasks.title'),
+    kind: 'tasks',
+    body: `<div id="ops-task-panel">
+      <div class="ops-bar ops-task-toolbar">
+        <button type="button" class="btn sm ghost" data-w3-diagnostics=""
+          title="${esc(t('web.ui.diagnostics'))}">${icon('activity', 15)}${esc(t('web.ui.diagnostics'))}</button>
+      </div>
+      <div id="ops-tasks"></div>
+    </div>`,
+  });
   updateTasks();
-  $('ops-tasks').addEventListener('click', async (event) => {
+  const onTaskClick = async (event) => {
+    const diagnosticsButton = event.target.closest('[data-w3-diagnostics]');
+    if (diagnosticsButton && !diagnosticsButton.disabled) {
+      diagnosticsButton.disabled = true;
+      const runId = diagnosticsButton.dataset.w3Diagnostics || null;
+      closeDrawer();
+      try {
+        await openW3Diagnostics({ runId, tableName: runId ? null : undefined });
+      } catch (error) {
+        toast(error.message, 'error');
+      } finally {
+        diagnosticsButton.disabled = false;
+      }
+      return;
+    }
     const button = event.target.closest('[data-cancel-task]');
     if (!button || button.disabled) return;
     const id = button.dataset.cancelTask;
@@ -129,7 +176,10 @@ export function openTasks() {
     } finally {
       requestRefresh();
     }
-  });
+  };
+  // The wrapper is recreated with each drawer, unlike #drawer-body which is shared. This keeps
+  // one handler per open task drawer even after repeated opens.
+  $('ops-task-panel').addEventListener('click', onTaskClick);
 }
 
 function daemonMarkup(d) {

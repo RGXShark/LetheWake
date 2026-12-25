@@ -17,6 +17,79 @@ public static class OracleSqlWriter
 
     public static SqlStatement WriteSourceTimeQuery() => new("SELECT SYSDATE FROM DUAL", []);
 
+    /// <summary>
+    /// Database role and open mode observed from V$DATABASE. Only source facts: the caller decides
+    /// what they mean. A permission error (ORA-00942 / ORA-01031) must be recorded as Unknown.
+    /// </summary>
+    public static SqlStatement WriteDatabaseRoleQuery() =>
+        new("SELECT database_role, open_mode FROM v$database", []);
+
+    /// <summary>
+    /// Data Guard lag strings from V$DATAGUARD_STATS. The view returns no rows on a primary.
+    /// VALUE is an interval string such as <c>+00 00:05:00</c>; an unreadable view is Unknown.
+    /// </summary>
+    public static SqlStatement WriteApplyLagQuery() =>
+        new("SELECT name, value FROM v$dataguard_stats WHERE LOWER(name) IN ('apply lag', 'transport lag')", []);
+
+    /// <summary>
+    /// MLOG switch facts from ALL_MVIEW_LOGS / USER_MVIEW_LOGS. SEQUENCE = YES is the only evidence
+    /// that an ordered SEQUENCE$$ column was requested. No fallback for unsequenced logs exists.
+    /// </summary>
+    public static SqlStatement WriteMlogSwitchQuery(string? ownerSchema, string logTable)
+    {
+        var validTable = NameGuard.ValidateIdentifier(logTable, "table");
+        if (string.IsNullOrWhiteSpace(ownerSchema))
+        {
+            const string userSql = """
+                SELECT "SEQUENCE", "PRIMARY_KEY", "ROWIDS"
+                FROM user_mview_logs
+                WHERE log_table = UPPER(:log_table)
+                """;
+            return new SqlStatement(userSql, [new SqlParam("log_table", validTable)]);
+        }
+
+        var validOwner = NameGuard.ValidateIdentifier(ownerSchema, "schema");
+        const string allSql = """
+            SELECT "SEQUENCE", "PRIMARY_KEY", "ROWIDS"
+            FROM all_mview_logs
+            WHERE log_owner = UPPER(:owner_name)
+              AND log_table = UPPER(:log_table)
+            """;
+        return new SqlStatement(allSql,
+            [new SqlParam("owner_name", validOwner), new SqlParam("log_table", validTable)]);
+    }
+
+    /// <summary>MIN/MAX/COUNT of SEQUENCE$$ for bootstrap facts (non-zero start detection).</summary>
+    public static SqlStatement WriteMlogSequenceBoundsQuery(string? ownerSchema, string logTable)
+    {
+        var mlog = FormatObject(ownerSchema, logTable);
+        return new SqlStatement($"SELECT MIN(SEQUENCE$$), MAX(SEQUENCE$$), COUNT(*) FROM {mlog}", []);
+    }
+
+    /// <summary>
+    /// Ordered list of the visible SEQUENCE$$ values after an exclusive checkpoint. This is the raw
+    /// evidence for <see cref="OracleMlogSequenceRules.Evaluate"/>: the evaluator, not MAX(sequence),
+    /// decides the safe advance.
+    /// </summary>
+    public static SqlStatement WriteMlogVisibleSequenceListQuery(
+        string? ownerSchema, string logTable, long afterExclusive, int maxRows)
+    {
+        if (afterExclusive < 0)
+        {
+            throw new InvalidOperationException("mlog_range_invalid");
+        }
+
+        if (maxRows <= 0)
+        {
+            throw new InvalidOperationException("mlog_range_invalid");
+        }
+
+        var mlog = FormatObject(ownerSchema, logTable);
+        return new SqlStatement(
+            $"SELECT SEQUENCE$$ FROM {mlog} WHERE SEQUENCE$$ > :last_seq ORDER BY SEQUENCE$$ FETCH FIRST :max_rows ROWS ONLY",
+            [new SqlParam("last_seq", afterExclusive), new SqlParam("max_rows", maxRows)]);
+    }
+
     public static SqlStatement WriteSelect(TableSyncConfig table, SplitSpec split)
     {
         if (table.Columns.Count == 0)
@@ -368,6 +441,9 @@ public static class OracleSqlWriter
         }
 
         var alias = NameGuard.QuoteDouble(name, "column");
+        if (column.NativeType.Equals("BINARY_FLOAT", StringComparison.OrdinalIgnoreCase))
+            return $"CAST({value} AS BINARY_DOUBLE) AS {alias}";
+
         if (column.CanonicalType == CanonicalType.Decimal)
         {
             // Avoid any round-trip through System.Decimal or a session-dependent decimal separator.

@@ -2,6 +2,9 @@ import { t, esc, api, toast, openDrawer, closeDrawer, confirmAction, state, expl
 import { icon } from './visuals.js';
 import { databaseError } from './database.js';
 import { available, bindTransforms, connections, headersFor, localized, pluginText, strategies, transformSection, v2 } from './plugins.js';
+// W3-05 field-mapping entry. mapping.js only imports ui.js, so there is no editor↔mapping cycle and
+// editors.js owns none of the mapping state: the dedicated module renders and persists everything.
+import { openMappingDrawer, renderMappingPanel } from './mapping.js';
 
 const text = (key, ...args) => t('web.editor.' + key, ...args);
 const list = (value) =>
@@ -649,4 +652,14 @@ export function openWideEditor(existing = null) {
   };
   kind.addEventListener('change', syncKind);
   syncKind();
+}
+
+// Open the field-mapping drawer for a saved table. Returns the drawer handle { close(), dispose() }.
+export function openMappingEditor(tableName, options = {}) {
+  return openMappingDrawer({ ...options, tableName });
+}
+
+// Mount the field-mapping panel in a caller-owned element. Returns { dispose(), refresh() }.
+export function renderMappingEntry(container, options = {}) {
+  return renderMappingPanel(container, options);
 }

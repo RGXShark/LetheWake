@@ -2,8 +2,11 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
 using System.IO.Compression;
+using System.Numerics;
 using System.Text;
 using LetheWake.Contracts;
+using LetheWake.Core.Mapping;
+using LetheWake.Core.Translation;
 
 namespace LetheWake.Core;
 
@@ -73,6 +76,262 @@ public sealed class DorisRowEncoder : IDisposable, LetheWake.Contracts.Plugins.V
             _written = start;
             throw;
         }
+    }
+
+    /// <summary>
+    /// Mapping-aware append: validates every numeric value against the decided target type
+    /// (BIGINT/INT/DECIMAL(p, s)/DOUBLE) before encoding. A value that would need rounding,
+    /// truncation or causes an overflow is refused as a whole row and nothing is written;
+    /// the written bytes for valid rows are identical to <see cref="AppendRow(RowRecord)"/>.
+    /// <paramref name="decisions"/> is aligned positionally with <c>row.Values</c>.
+    /// </summary>
+    public void AppendRow(RowRecord row, IReadOnlyList<MappingDecision> decisions) =>
+        AppendMappedRow(row, decisions, fixedDecimalScale: false);
+
+    // Replica digests compare Oracle TM9 with Doris fixed-scale readback. Keep the
+    // regular transfer path byte-compatible with previously dispatched batches.
+    internal void AppendReplicaRow(RowRecord row, IReadOnlyList<MappingDecision> decisions) =>
+        AppendMappedRow(row, decisions, fixedDecimalScale: true);
+
+    internal void AppendStoredRow(RowRecord row, IReadOnlyList<MappingDecision> decisions) =>
+        AppendMappedRow(row, decisions, fixedDecimalScale: true, stored: true);
+
+    private void AppendMappedRow(RowRecord row, IReadOnlyList<MappingDecision> decisions, bool fixedDecimalScale,
+        bool stored = false)
+    {
+        ArgumentNullException.ThrowIfNull(decisions);
+        var values = row.Values;
+        if (decisions.Count != values.Length)
+        {
+            throw new ArgumentException("mapping_decisions_count_mismatch", nameof(decisions));
+        }
+
+        object?[]? rewritten = null;
+        for (var i = 0; i < values.Length; i++)
+        {
+            var normalized = ValidateMappedValue(values[i], decisions[i], i, fixedDecimalScale, stored);
+            if (normalized is null)
+            {
+                continue;
+            }
+
+            rewritten ??= (object?[])values.Clone();
+            rewritten[i] = normalized;
+        }
+
+        // Validation and normalization happen for the complete row before AppendRow writes a
+        // single byte. Its catch rollback also covers an unexpected write failure, so a bad row
+        // can never leave a partial line in the pooled UTF-8 buffer.
+        AppendRow(rewritten is null ? row : row with { Values = rewritten });
+    }
+
+    /// <summary>
+    /// Mapping-aware append gated by the original E-side schema and its resolving report.
+    /// <see cref="MappingResolutionRules.RequireDdlDecisions(TableSchema, MappingResolutionReport)"/>
+    /// rejects any NeedsConfirmation/Blocked column before a single byte is written.
+    /// </summary>
+    public void AppendRow(RowRecord row, TableSchema schema, MappingResolutionReport report)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        var decisions = MappingResolutionRules.RequireDdlDecisions(schema, report);
+        var normalized = DdlTypeValidator.ValidateAndNormalize(schema, decisions);
+        if (schema.Columns.Count != row.Values.Length)
+        {
+            throw new ArgumentException("mapping_schema_value_count_mismatch", nameof(schema));
+        }
+
+        AppendRow(row, normalized);
+    }
+
+    private static string? ValidateMappedValue(object? value, MappingDecision decision, int index, bool fixedDecimalScale, bool stored)
+    {
+        ArgumentNullException.ThrowIfNull(decision);
+        if (value is null or DBNull)
+        {
+            return null;
+        }
+
+        if (!DorisTargetTypes.TryParse(decision.TargetType, out var target))
+        {
+            throw new InvalidOperationException(
+                $"{MappingResolutionCodes.InvalidDecision}: column '{decision.SourceColumn}' has an invalid target type");
+        }
+
+        // Only the source is converted to its expected representation. In particular
+        // a VARCHAR read from Doris must retain leading zeroes, whitespace and scale.
+        if (target.Kind is DorisTargetKind.String or DorisTargetKind.Varchar &&
+            (stored || !IsNumericSource(decision)))
+            return null;
+
+        if (IsNonFinite(value))
+        {
+            throw new InvalidDataException(
+                $"{NumericMappingCodes.NonFiniteValue}: column '{decision.SourceColumn}' is not a finite number");
+        }
+
+        // A numeric value explicitly mapped to text uses one canonical, culture-independent
+        // decimal spelling. It is produced directly from the digits/exponent with ExactDecimal;
+        // it never passes through System.Decimal (28-29 digits) or Double.
+        if (target.Kind is DorisTargetKind.String or DorisTargetKind.Varchar && IsNumericSource(decision))
+        {
+            var text = ValueText(value);
+            if (!ExactDecimal.TryNormalize(text, out var canonical))
+            {
+                throw new InvalidDataException(
+                    $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' value '{text}' is not an exact decimal text for {decision.TargetType}");
+            }
+
+            if (target.Kind == DorisTargetKind.Varchar && canonical.Length > target.Length)
+            {
+                throw new InvalidDataException(
+                    $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' canonical decimal text needs {canonical.Length} characters but {decision.TargetType} allows {target.Length}");
+            }
+
+            return canonical;
+        }
+
+        switch (target.Kind)
+        {
+            case DorisTargetKind.Int32:
+                return decision.Scale is < 0
+                    ? RequireInteger(value, decision, index, int.MinValue, int.MaxValue)
+                    : RequireInteger(value, decision, index, int.MinValue, int.MaxValue, returnNormalized: false);
+            case DorisTargetKind.Int64:
+                return decision.Scale is < 0
+                    ? RequireInteger(value, decision, index, long.MinValue, long.MaxValue)
+                    : RequireInteger(value, decision, index, long.MinValue, long.MaxValue, returnNormalized: false);
+            case DorisTargetKind.Decimal:
+                var exact = RequireDecimal(value, decision, index, target.Precision, target.Scale);
+                if (fixedDecimalScale) return ExactDecimal.FormatScaled(exact, target.Scale);
+                return decision.Scale is < 0 ? exact : null;
+            case DorisTargetKind.Double:
+                if (stored && value is string pair)
+                {
+                    var split = pair.IndexOf(':');
+                    if (split <= 0 || !long.TryParse(pair.AsSpan(0, split), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out var mantissa) ||
+                        !int.TryParse(pair.AsSpan(split + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var exponent) ||
+                        exponent is < -1076 or > 969)
+                        throw new InvalidDataException("verification_double_invalid");
+                    var decoded = Math.ScaleB(mantissa, exponent);
+                    if (!double.IsFinite(decoded) || (mantissa != 0 && decoded == 0))
+                        throw new InvalidDataException("verification_double_invalid");
+                    return decoded.ToString("R", CultureInfo.InvariantCulture);
+                }
+                if (fixedDecimalScale && value is float single)
+                    return ((double)single).ToString("R", CultureInfo.InvariantCulture);
+                if (fixedDecimalScale && value is double zero && zero == 0) return "0";
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    private static string? RequireInteger(object value, MappingDecision decision, int index, long min, long max,
+        bool returnNormalized = true)
+    {
+        var text = ValueText(value);
+        if (!ExactDecimal.TryNormalize(text, out var normalized) || normalized.Contains('.'))
+        {
+            throw new InvalidDataException(
+                $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' value '{text}' does not fit {decision.TargetType}");
+        }
+
+        if (!BigInteger.TryParse(normalized, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var integer) ||
+            integer < min || integer > max)
+        {
+            throw new InvalidDataException(
+                $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' value '{text}' exceeds {decision.TargetType}");
+        }
+
+        return returnNormalized ? normalized : null;
+    }
+
+    private static string RequireDecimal(object value, MappingDecision decision, int index, int precision, int scale)
+    {
+        var text = ValueText(value);
+        if (!ExactDecimal.TryNormalize(text, out var normalized))
+        {
+            throw new InvalidDataException(
+                $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' value '{text}' is not an exact decimal");
+        }
+
+        if (normalized.Contains('.'))
+        {
+            var fraction = normalized.Length - normalized.IndexOf('.') - 1;
+            if (fraction > scale)
+            {
+                throw new InvalidDataException(
+                    $"{NumericMappingCodes.ValueScaleExceeded}: column '{decision.SourceColumn}' value '{text}' needs {fraction} fraction digits but {decision.TargetType} allows {scale}");
+            }
+        }
+
+        if (!ExactDecimal.Fits(normalized, precision, scale))
+        {
+            throw new InvalidDataException(
+                $"{NumericMappingCodes.ValueOutOfRange}: column '{decision.SourceColumn}' value '{text}' does not fit {decision.TargetType}");
+        }
+
+        return normalized;
+    }
+
+    private static string ValueText(object value) => value switch
+    {
+        string text => text,
+        decimal dec => dec.ToString(CultureInfo.InvariantCulture),
+        double d => d.ToString("R", CultureInfo.InvariantCulture),
+        float f => f.ToString("R", CultureInfo.InvariantCulture),
+        BigInteger integer => integer.ToString(CultureInfo.InvariantCulture),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
+    };
+
+    private static bool IsNonFinite(object value) => value switch
+    {
+        double d => !double.IsFinite(d),
+        float f => !float.IsFinite(f),
+        string s => IsNonFiniteText(s),
+        _ => false
+    };
+
+    private static bool IsNonFiniteText(string? text)
+    {
+        if (text is null)
+        {
+            return false;
+        }
+
+        var trimmed = text.Trim();
+        return trimmed.Equals("NaN", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Infinity", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("+Infinity", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("-Infinity", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Inf", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("+Inf", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("-Inf", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsNumericSource(MappingDecision decision)
+    {
+        var native = decision.NativeType?.Trim().ToUpperInvariant() ?? string.Empty;
+        var paren = native.IndexOf('(');
+        if (paren >= 0)
+        {
+            native = native[..paren].Trim();
+        }
+
+        native = string.Join(' ', native.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        foreach (var suffix in new[] { " UNSIGNED", " SIGNED", " ZEROFILL" })
+        {
+            while (native.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                native = native[..^suffix.Length].TrimEnd();
+            }
+        }
+
+        return native is "NUMBER" or "NUMERIC" or "DECIMAL" or "DEC" or "FIXED"
+            or "TINYINT" or "SMALLINT" or "MEDIUMINT" or "INT" or "INTEGER" or "INT32"
+            or "BIGINT" or "INT64" or "FLOAT" or "DOUBLE" or "REAL" or "FLOAT4" or "FLOAT8"
+            or "BINARY_FLOAT" or "BINARY_DOUBLE";
     }
 
     /// <summary>
@@ -223,10 +482,20 @@ public sealed class DorisRowEncoder : IDisposable, LetheWake.Contracts.Plugins.V
                 return;
 
             case double f64:
+                if (!double.IsFinite(f64))
+                {
+                    throw new InvalidDataException($"{NumericMappingCodes.NonFiniteValue}: double value is not finite");
+                }
+
                 WriteFormatted(f64);
                 return;
 
             case float f32:
+                if (!float.IsFinite(f32))
+                {
+                    throw new InvalidDataException($"{NumericMappingCodes.NonFiniteValue}: float value is not finite");
+                }
+
                 WriteFormatted(f32);
                 return;
 

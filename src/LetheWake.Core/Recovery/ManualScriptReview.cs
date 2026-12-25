@@ -19,7 +19,7 @@ public static class ManualScriptReview
         }
 
         var journal = store as IRecoveryStore ?? throw new InvalidOperationException("durable_state_required");
-        var plan = TablePlan.Create(config, table);
+        var plan = ExecutionBindingFactory.Bind(config, table).Plan;
         if (!string.Equals(mappingHash, plan.MappingHash, StringComparison.Ordinal))
         {
             throw new InvalidOperationException("manual_mapping_changed");

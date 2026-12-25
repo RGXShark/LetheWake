@@ -49,6 +49,10 @@ public static partial class LetheWakeWebApp
             uri.Scheme is "http" or "https" && uri.UserInfo.Length == 0 &&
             uri.PathAndQuery == "/" && uri.Fragment.Length == 0);
 
+    private static bool ValidCompressionDraft(DatabaseDraft draft) =>
+        (draft.Compression is not { } compression || Enum.IsDefined(compression)) &&
+        (draft.CompressionMode is not { } mode || Enum.IsDefined(mode));
+
     private static SourceConnectionDetails ReadSourceDetails(SourceConnectionConfig source)
     {
         if (source.Kind is not (SourceKind.Oracle or SourceKind.MySql)) return SourceConnectionDetails.Empty;
@@ -259,6 +263,9 @@ public static partial class LetheWakeWebApp
                 BeHttpEndpoints = be,
                 ReadStreamLoadHistory = draft.History ?? d.ReadStreamLoadHistory,
                 Compression = draft.Compression ?? d.Compression,
+                // Existing connections keep their configured mode when a caller only changes
+                // non-compression fields. "Auto" is a selection mode, never a CompressionKind.
+                CompressionMode = draft.CompressionMode ?? d.CompressionMode,
                 CredentialOwner = owner
             };
             string? staged = null;
@@ -446,7 +453,9 @@ public static partial class LetheWakeWebApp
             testDoris = d with
             {
                 QueryHost = host, QueryPort = port, Database = database, Username = username, FeHttpEndpoints = fe,
-                DirectToBe = direct, BeHttpEndpoints = be, Password = password, PasswordEnv = null, CredentialOwner = null
+                DirectToBe = direct, BeHttpEndpoints = be, Password = password, PasswordEnv = null, CredentialOwner = null,
+                Compression = draft.Compression ?? d.Compression,
+                CompressionMode = draft.CompressionMode ?? d.CompressionMode
             };
         }
         else
@@ -584,6 +593,7 @@ public static partial class LetheWakeWebApp
                     kind = "Doris", d.QueryHost, d.QueryPort, d.Database, d.FeHttpEndpoints, links = Links(null),
                     instanceId = d.ClusterId, timeout = d.HttpTimeoutSeconds, be = d.BeHttpEndpoints, direct = d.DirectToBe,
                     history = d.ReadStreamLoadHistory, compression = d.Compression.ToString(),
+                    compressionMode = d.CompressionMode?.ToString(),
                     username = string.IsNullOrEmpty(d.UsernameEnv) ? d.Username : null, d.UsernameEnv,
                     binding = Binding(d.PasswordEnv, LocalCredentialStore.Scope(d)),
                     inline = !string.IsNullOrEmpty(d.Password) && string.IsNullOrEmpty(d.PasswordEnv) });
@@ -631,9 +641,15 @@ public static partial class LetheWakeWebApp
             var target = draft.Kind == "Doris";
             var adapter = adapters.FirstOrDefault(a => a.Kind.ToString() == draft.Kind);
             if (target ? sink is null : adapter is null) return Conflict("plugin_missing");
+            if (target && !ValidCompressionDraft(draft)) return Conflict("connection_invalid");
             var oldSource = cfg.Sources.GetValueOrDefault(draft.Name);
             var targetName = cfg.Connections.Values.FirstOrDefault(c => c.ProviderId == BuiltInIds.Doris)?.Name ?? "Doris";
-            bool exists = target ? HasDoris(cfg) : oldSource is not null;
+            // V1 has one structural Doris slot that always exists. Treat its empty default as
+            // not-yet-created so the first explicit create can default to Auto without ever
+            // overwriting an already configured legacy target.
+            bool exists = target
+                ? cfg.DocumentV2 is not null ? HasDoris(cfg) : !string.IsNullOrWhiteSpace(cfg.Doris.Database)
+                : oldSource is not null;
             if (draft.Create == exists || (target && exists && draft.Name != targetName) ||
                 (!target && oldSource is not null && oldSource.Kind != adapter!.Kind))
                 return Conflict("connection_identity_invalid");
@@ -704,7 +720,10 @@ public static partial class LetheWakeWebApp
                         CredentialOwner = owner, ClusterId = draft.InstanceId ?? d.ClusterId,
                         HttpTimeoutSeconds = draft.Timeout ?? d.HttpTimeoutSeconds, DirectToBe = draft.Direct ?? d.DirectToBe,
                         BeHttpEndpoints = draft.Be ?? d.BeHttpEndpoints, ReadStreamLoadHistory = draft.History ?? d.ReadStreamLoadHistory,
-                        Compression = draft.Compression ?? d.Compression };
+                        Compression = draft.Compression ?? d.Compression,
+                        // A genuinely new connection defaults to run-level Auto negotiation. Editing
+                        // an existing connection (including legacy mode == null) preserves its mode.
+                        CompressionMode = draft.CompressionMode ?? (draft.Create ? CompressionSelectionMode.Auto : d.CompressionMode) };
                     if ((d.DirectToBe && string.IsNullOrWhiteSpace(d.BeHttpEndpoints)) ||
                         (!string.IsNullOrWhiteSpace(d.BeHttpEndpoints) && !ValidDorisEndpoints(d.BeHttpEndpoints)))
                         return Conflict("connection_invalid");
@@ -801,6 +820,7 @@ internal sealed class DatabaseDraft
     public bool? Direct { get; init; }
     public bool? History { get; init; }
     public CompressionKind? Compression { get; init; }
+    public CompressionSelectionMode? CompressionMode { get; init; }
 
     public bool HostValid() => Uri.CheckHostName(Host) is UriHostNameType.Dns or UriHostNameType.IPv4;
 
@@ -830,6 +850,12 @@ public sealed partial class ConfigDocumentStore
         IConnectorRegistry registry, CancellationToken ct, DaemonOperationGuard? heldGuard = null, bool bypassGuard = false) =>
         WriteAsync(current =>
         {
+            if (source is null && draft.Create && doris.CompressionMode is null)
+            {
+                // Store-level guarantee for genuinely new Doris connections even when a caller
+                // does not go through the HTTP draft defaults.
+                doris = doris with { CompressionMode = CompressionSelectionMode.Auto };
+            }
             if (current.DocumentV2 is not null)
             {
                 var options = source is null
@@ -840,6 +866,8 @@ public sealed partial class ConfigDocumentStore
                         ["BeHttpEndpoints"] = doris.BeHttpEndpoints, ["DirectToBe"] = doris.DirectToBe,
                         ["ReadStreamLoadHistory"] = doris.ReadStreamLoadHistory }
                     : new JsonObject { ["ConnectionStringEnv"] = source.ConnectionStringEnv, ["CommandTimeoutSeconds"] = source.CommandTimeoutSeconds };
+                if (source is null && doris.CompressionMode is { } compressionMode)
+                    options["CompressionMode"] = compressionMode.ToString();
                 if (source is not null) options["FetchSizeBytes"] = source.FetchSizeBytes;
                 var changes = new JsonObject { ["Name"] = draft.Name, ["Role"] = source is null ? "sink" : "source",
                     ["ProviderId"] = source is null ? BuiltInIds.Doris : BuiltInIds.ForSource(source.Kind), ["Options"] = options };

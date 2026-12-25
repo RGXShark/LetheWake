@@ -127,6 +127,37 @@ Download the [Plugin SDK](https://github.com/RGXShark/LetheWake/releases/latest/
 
 [Plugin quickstart](docs/development/plugins.md) · [Build from source](docs/development/build.md)
 
+## Preflight, mappings, recovery review and diagnostics (W3)
+
+The W3 console adds four read-first operator workflows. All are local/offline operations; preflight and previews are read-only and do not authorize a later risky action.
+
+- **Preflight.** Before running a pipeline, open its action menu and choose Preflight, or run `lethewake preflight --config <path> --table <name> --op full --json`. The report groups blockers, warnings, ready and unknown checks with machine codes, affected columns, next steps and a trace ID (CLI exit `0` ready, `1` blocked, `2` invalid, `130` cancelled). It starts no source read, target PUT, DDL, acknowledgement, refresh or watermark write. A later run rechecks permissions, schema and configuration. Creating a missing target is a separate time-limited confirmation.
+- **Column mapping.** The Mapping tab shows every source column with native type, precision/scale, allowed target types, risk and the reason for any block. Unconfirmed or lossy decisions never reach DDL. Saving stores explicit overrides in the pipeline (`MappingOverrides`, CLI `lethewake mapping inspect|preview|apply --config <path> --table <name> [--override <COL=TYPE[:REASON]>] [--reset <COL>] [--confirm] [--json]`); the same confirmed decisions drive DDL, full/incremental encoding and comparison after a restart. Free-form SQL is not accepted.
+- **Recovery review.** The Recovery tab classifies open batches as verified, pending, unknown, conflict or failed (Verified batches are never counted as pending), pages through the complete list, and opens details only by full label. Recheck appends read-only evidence; preview never executes. A local safe action such as acknowledging a Verified batch needs a single-use, time-limited server approval token, revalidation under the original lock, and is recorded in the SQLite audit trail (`lethewake recovery list|detail|recheck|preview|audit --config <path> ...`). Unknown batches are never resent, advanced, refreshed or replaced.
+- **Run diagnostics.** Task details link to a run-level summary: stage latency percentiles (P50/P95/P99 with sample count and time range), throughput, bytes, batches, retries and the pinned first error. Uncollected stages are shown as not collected rather than zero. The drawer previews a redacted, bounded, versioned report before export (`lethewake diagnostics summary|export --config <path> [--preview] [--out <path>]`). Credentials, Authorization headers, URL tokens, connection strings, raw SQL/responses, business rows and local absolute paths are removed; diagnostic failures never change sync results or mask the first error.
+
+  By default the CLI retains no diagnostics file and a separate `diagnostics` process can only see its own process memory. To read a completed sync or inspection from another CLI process, explicitly retain a report and then read that file with `--input` (Chinese and space-containing paths are supported):
+
+  ```powershell
+  # 1) Write once after the run summary; without --diagnostics-out no report file is created.
+  lethewake sync-full --config <path> --table orders --diagnostics-out "reports/订单 诊断.json"
+  lethewake sync-inc  --config <path> --diagnostics-out "reports/增量 诊断.json"
+  lethewake inspect   --config <path> --table orders --diagnostics-out "reports/巡检 诊断.json"
+
+  # 2) Read it from a different CLI process; the project name must match exactly (Ordinal).
+  lethewake diagnostics summary --config <path> --input "reports/订单 诊断.json" --table orders --limit 20 --json
+
+  # 3) Preview prints redacted JSON to stdout only and never writes a file.
+  lethewake diagnostics export --config <path> --input "reports/订单 诊断.json" --preview --json
+
+  # 4) Export as a new report atomically; an existing target is never overwritten.
+  lethewake diagnostics export --config <path> --input "reports/订单 诊断.json" --out "reports/导出 诊断.json" --json
+  ```
+
+  `--diagnostics-out <path>` is optional on `sync-full`, `sync-inc` and `inspect`. It runs after the run summary for both success (exit `0`) and controlled failure (exit `1`), and persists only bytes returned by a successful redacted export. A same-directory temp file (`<fileName>.<guid>.tmp`) is flushed and moved with no-overwrite semantics: an existing target (`diagnostics_file_exists`), unwritable path (`diagnostics_write_failed`) or export failure (`diagnostics_export_failed`) only prints a stderr warning and a file-log entry, and never changes the primary exit code (`130` cancellation stays `130`). `--diagnostics-out` requires a non-empty path value not starting with `--` (exit `2` otherwise).
+
+  `--input <path>` is untrusted input: before use the CLI checks that it is a readable regular file within `--max-bytes` and at most 8 MiB, that the root is a valid JSON object with `schemaVersion` 1, that `projectName` is non-empty and exactly equal to the configured project (otherwise `diagnostics_project_mismatch`, preventing cross-project reads), and that `runs` is an array of objects. The whole tree is then passed through the redaction boundary again before case-insensitive `--table` filtering and bounded `--max-runs`, `--max-events`, `--max-bytes` and `--timeout-ms` trimming with recalculated counts. Invalid, missing, unreadable, oversized or cross-project input exits `2` with a localized machine-code error on stderr; a timeout exits `1`. `--preview` prints only to stdout and writes nothing; `--out` uses the same atomic no-overwrite writer and returns `1` on an existing or unwritable target without touching the existing file. Without `--input`, JSON adds `source: "process_memory"` and a localized `hint`, and text output states that only this process memory is being read and shows the `--diagnostics-out <path>` / `--input <path>` workflow instead of presenting an empty result as historical sync data.
+
 <a name="roadmap"></a>
 
 ## Roadmap
@@ -146,6 +177,10 @@ A database joins the support matrix only after its read, write, recovery, and re
 
 <a name="docs"></a>
 
+## Check what reached Doris
+
+Open a pipeline’s comparison tab to check missing rows, extra rows and changed fields. A successful load alone cannot prove that both tables match. See the [verification guide](docs/databases/verification.md) for readback, scheduling and limits.
+
 ## Documentation
 
 | Task | Guides |
@@ -159,6 +194,8 @@ A database joins the support matrix only after its read, write, recovery, and re
 <a name="oracle-mlog"></a>
 
 For Oracle change logs and hard deletes, see [OracleMlog](docs/databases/oracle.md#oracle-mlog).
+
+For a read-only standby, shared log without a sequence, or an unresolved old batch, open **Pipelines → Replica** or use the CLI to [build and publish an isolated replica](docs/databases/replica.md). A refresh scans the full source, transfers changed rows and delete markers, and requires explicit confirmation to publish a separate reader view.
 
 ## License
 

@@ -41,7 +41,11 @@ public sealed class PipelineStateTests : IDisposable
     private TablePlan Plan(TableSyncConfig table) => TablePlan.Create(_config, table);
     private Task<SyncRunReport> Run(TableSyncConfig table, SyncMode mode = SyncMode.Incremental,
         FakeSourceAdapter? source = null) =>
-        new SyncEngineService([source ?? _source], _sink, _store).RunTableSyncAsync(_config, table, mode, default);
+        Run(_config, table, mode, source);
+
+    private Task<SyncRunReport> Run(LetheWakeConfig config, TableSyncConfig table, SyncMode mode = SyncMode.Incremental,
+        FakeSourceAdapter? source = null) =>
+        new SyncEngineService([source ?? _source], _sink, _store).RunTableSyncAsync(config, table, mode, default);
 
     [Fact]
     public async Task NewOrRetargetedPipelineNeverInheritsTheOldProgress()
@@ -54,12 +58,12 @@ public sealed class PipelineStateTests : IDisposable
         var old = await _store.GetCheckpointAsync(Plan(_table).Identity, default);
         Assert.NotNull(old);
         var target = _table with { TargetTable = "empty_new_table" };
-        Assert.Contains("initialization_required", (await Run(target)).ErrorMessage);
+        Assert.Contains("initialization_required", (await Run(_config with { Tables = [target] }, target)).ErrorMessage);
         Assert.Null(await _store.GetCheckpointAsync(Plan(target).Identity, default));
         Assert.Equal(old, await _store.GetCheckpointAsync(Plan(_table).Identity, default));
         var renamed = _table with { Name = "new_name", Parallelism = 1, BatchRowCount = 4 };
         Assert.Equal(Plan(_table).MappingHash, Plan(renamed).MappingHash);
-        Assert.True((await Run(renamed)).Succeeded);
+        Assert.True((await Run(_config with { Tables = [renamed] }, renamed)).Succeeded);
         Assert.Equal(99L, (await _store.GetCheckpointAsync(Plan(renamed).Identity, default))!.LastSequence);
     }
 
@@ -99,19 +103,21 @@ public sealed class PipelineStateTests : IDisposable
         TestDatabase.Release(_config.StateDbPath);
         File.Copy(file, file + ".backup");
         Assert.Contains("initialization_required", (await Run(_table)).ErrorMessage);
-        Assert.Contains("legacy_mapping_mismatch", (await Run(_table with { LegacyMappingHash = "wrong" })).ErrorMessage);
+        var wrong = _table with { LegacyMappingHash = "wrong" };
+        Assert.Contains("legacy_mapping_mismatch", (await Run(_config with { Tables = [wrong] }, wrong)).ErrorMessage);
         var approved = _table with { LegacyMappingHash = Plan(_table).MappingHash };
+        var approvedConfig = _config with { Tables = [approved] };
         var source = new EmptySource();
-        Assert.True((await Run(approved, source: source)).Succeeded);
+        Assert.True((await Run(approvedConfig, approved, source: source)).Succeeded);
         Assert.Equal(legacy.LastUpdateTime, source.LastRead?.LastUpdateTime);
         await _store.InitializeAsync(default);
-        Assert.True((await Run(approved, source: source)).Succeeded);
+        Assert.True((await Run(approvedConfig, approved, source: source)).Succeeded);
         Assert.Equal(legacy, await _store.GetLegacyCheckpointAsync(_config.ProjectName, _table.Name, default));
         var inventory = await _store.ListCheckpointsAsync(_config.ProjectName, default);
         Assert.Equal("removed_table", Assert.Single(inventory, x => x.PipelineId is null).Name);
         Assert.Equal(Plan(_table).MappingHash, Assert.Single(inventory, x => x.PipelineId == _table.PipelineId).MappingHash);
         var duplicate = approved with { PipelineId = "another-pipeline" };
-        Assert.Equal("legacy_already_imported", (await Run(duplicate)).ErrorMessage);
+        Assert.Equal("legacy_already_imported", (await Run(_config with { Tables = [duplicate] }, duplicate)).ErrorMessage);
         Assert.Null(await _store.GetCheckpointAsync(Plan(duplicate).Identity, default));
         TestDatabase.Release(_config.StateDbPath);
         File.Copy(file + ".backup", file, overwrite: true);
@@ -151,8 +157,9 @@ public sealed class PipelineStateTests : IDisposable
     {
         var source = new EmptySource();
         var table = _table with { Initialization = start, InitialTime = source.Time.AddDays(-1) };
-        Assert.True((await Run(table, source: source)).Succeeded);
-        Assert.True((await Run(table, source: source)).Succeeded);
+        var config = _config with { Tables = [table] };
+        Assert.True((await Run(config, table, source: source)).Succeeded);
+        Assert.True((await Run(config, table, source: source)).Succeeded);
         Assert.Equal(start == InitializationMode.FromNow ? source.Time : table.InitialTime, source.LastRead!.LastUpdateTime);
         Assert.Equal(source.LastRead.LastUpdateTime!.Value.DateTime,
             LetheWake.Core.Translation.SourceReadWindow.Since(table, source.LastRead));

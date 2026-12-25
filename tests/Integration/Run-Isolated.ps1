@@ -1,6 +1,15 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
+    [switch] $ComparisonLoad,
+    [switch] $CrossScale,
+    [switch] $ConcurrentScale,
+    [switch] $ScanHintOnly,
+    [switch] $ReplyHistory,
+    [switch] $ReplicaBrowser,
+    [switch] $W5,
+    [switch] $W4,
+    [ValidateSet('4.1.3','4.0.8')][string] $DorisVersion = '4.1.3',
     [ValidateSet('both','baseline','current')][string] $Flavor = 'both',
     [ValidateRange(0, 5000)][int] $SoakRounds = 600,
     [ValidateRange(0, 60000)][int] $PauseMs = 650,
@@ -13,6 +22,20 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($ScanHintOnly) { $ConcurrentScale = $true }
+if ($ComparisonLoad -or $CrossScale -or $ConcurrentScale) { $W4 = $true; $SkipPerf = $true }
+if ($ReplyHistory) {
+    if ($DorisVersion -ne '4.1.3') { throw 'history_fixture_needs_single_container' }
+    $W5 = $true
+    $SkipPerf = $true
+}
+if ($ReplicaBrowser) { $W5 = $true }
+if ($W5) { $W4 = $true }
+if ($W4) {
+    if ($Paired -or $WideStatusCatalog -or $Runs -lt 3) { throw 'invalid_w4_matrix' }
+    $Flavor = 'current'
+    $SkipHistory = $true
+} elseif ($DorisVersion -ne '4.1.3') { throw 'version_override_requires_w4' }
 if ($Paired -and ($Flavor -ne 'both' -or $SkipPerf -or $IncludeTransform -or $SoakRounds -ne 0)) {
     throw 'Use -Paired -SoakRounds 0 with both flavors. Stress and transform tests are separate runs.'
 }
@@ -132,7 +155,11 @@ $owned = $false
 try {
     Write-RunLog "Isolation $id. Results $evidence"
     Write-RunLog "Flavor=$Flavor Runs=$Runs Paired=$Paired Transform=$IncludeTransform SoakRounds=$SoakRounds PauseMs=$PauseMs"
-    $null = docker network create --label "lethewake.qa=$id" $network
+    $netOptions = @()
+    if ($DorisVersion -eq '4.0.8') {
+        $netOptions = @('--subnet',"10.234.$(Get-Random -Minimum 10 -Maximum 245).0/24")
+    }
+    $null = docker network create --label "lethewake.qa=$id" @netOptions $network
     if ($LASTEXITCODE -ne 0) { throw 'network_start_failed' }
     $owned = $true
     $env:LW_QA_RUN = $id
@@ -144,7 +171,18 @@ try {
     if (!$WideStatusCatalog) {
         Start-TestContainer $oracle @('-p','127.0.0.1:21521:1521','-e','APP_USER=LW_QA','-e','APP_USER_PASSWORD','-e','ORACLE_PASSWORD','gvenzl/oracle-free:23-slim-faststart')
     }
-    Start-TestContainer $doris @('-p','127.0.0.1:29030:9030','-p','127.0.0.1:28030:8030','-p','127.0.0.1:28040:8040','--ulimit','nofile=1048576:1048576','apache/doris:all-in-one-4.1.3')
+    $splitDoris = $DorisVersion -eq '4.0.8'
+    if ($splitDoris) {
+        $subnet = docker network inspect $network --format '{{(index .IPAM.Config 0).Subnet}}'
+        if ($subnet -notmatch '^(\d+\.\d+\.\d+)\.0/(16|20|24)$') { throw 'unsupported_test_network' }
+        $fe = "$($Matches[1]).20"
+        $be = "$($Matches[1]).21"
+        $servers = "FE_SERVERS=fe1:${fe}:9010"
+        Start-TestContainer $doris @('--ip',$fe,'-e',$servers,'-e','FE_ID=1','-p','127.0.0.1:29030:9030','-p','127.0.0.1:28030:8030','apache/doris:fe-4.0.8')
+        Start-TestContainer "lw-be-$id" @('--ip',$be,'-e',$servers,'-e',"BE_ADDR=${be}:9050",'-p','127.0.0.1:28040:8040','--ulimit','nofile=1048576:1048576','apache/doris:be-4.0.8')
+    } else {
+        Start-TestContainer $doris @('-p','127.0.0.1:29030:9030','-p','127.0.0.1:28030:8030','-p','127.0.0.1:28040:8040','--ulimit','nofile=1048576:1048576',"apache/doris:all-in-one-$DorisVersion")
+    }
     $env:LW_QA_MYSQL = "Server=127.0.0.1;Port=23306;User ID=lw_qa;Password=$env:MYSQL_PASSWORD;Database=lw_qa;SslMode=Disabled;AllowPublicKeyRetrieval=true"
     $env:LW_QA_ORA = "Data Source=127.0.0.1:21521/FREEPDB1;User Id=LW_QA;Password=$env:APP_USER_PASSWORD"
     foreach ($key in 'MYSQL_PASSWORD','MYSQL_ROOT_PASSWORD','APP_USER_PASSWORD','ORACLE_PASSWORD') { [Environment]::SetEnvironmentVariable($key,$null) }
@@ -158,7 +196,14 @@ try {
             $null = docker exec $oracle healthcheck.sh 2>$null
             $oraReady = $LASTEXITCODE -eq 0
         }
-        $doReady = (docker inspect --format '{{.State.Health.Status}}' $doris) -eq 'healthy'
+        $doReady = $splitDoris -or (docker inspect --format '{{.State.Health.Status}}' $doris) -eq 'healthy'
+        if ($W4 -and $doReady) {
+            $rows = docker exec $doris mysql -uroot --host=127.0.0.1 -P9030 -B -e 'SHOW BACKENDS' 2>$null
+            $doReady = $LASTEXITCODE -eq 0 -and @($rows | ConvertFrom-Csv -Delimiter "`t" | Where-Object {
+                # A registered BE may report 1.000 B until its first storage heartbeat.
+                $_.Alive -eq 'true' -and $_.AvailCapacity -match '^[1-9]\d*(?:\.\d+)?\s*[MGTPE]i?B$'
+            }).Count -eq 1
+        }
         Write-RunLog "MySQL=$myReady Oracle=$oraReady Doris=$doReady"
         if ([DateTime]::UtcNow -gt $until) { throw 'isolation_timeout' }
     } until ($myReady -and $oraReady -and $doReady)
@@ -172,6 +217,77 @@ try {
     $seeded = $false
     foreach ($variant in $flavors) {
         Use-Flavor $variant
+        if ($W4) {
+            Write-RunLog "W4 requested Doris $DorisVersion"
+            $actualVersion = docker exec $doris mysql -uroot '--host=127.0.0.1' -P9030 -Nse 'SELECT @@version_comment'
+            if ($LASTEXITCODE -ne 0 -or $actualVersion -notlike "*doris-$DorisVersion-*") { throw 'w4_version_mismatch' }
+            Write-RunLog "W4 FE $actualVersion"
+            # The browser reads source assets while the host runs its compiled endpoint.
+            # Always rebuild both sides to avoid testing a stale API with fresh JS.
+            if ($ReplicaBrowser) {
+                & dotnet build (Join-Path $root 'src/LetheWake.Host.Web') -c Release --no-restore -v:q *> "$env:LW_QA_EVIDENCE/build-web.txt"
+                if ($LASTEXITCODE -ne 0) { throw 'web_build_failed' }
+            }
+            if ($ConcurrentScale) {
+                Build-Harness SoakSeed
+                Invoke-Harness SoakSeed seed100m @()
+                if ($failed.Count) { throw 'seed100m_failed' }
+                Build-Harness SameTableSoak
+                $soakArgs = @()
+                if ($ScanHintOnly) { $soakArgs += '--hint-only' }
+                Invoke-Harness SameTableSoak soak100m $soakArgs
+                continue
+            }
+            if ($CrossScale) {
+                Build-Harness CrossScale
+                Invoke-Harness CrossScale scale @()
+                continue
+            }
+            if ($ComparisonLoad) {
+                Build-Harness ComparisonLoad
+                Invoke-Harness ComparisonLoad comparison @((Join-Path $root 'src/LetheWake.Host.Cli/bin/Release/net11.0/lethewake.dll'))
+                continue
+            }
+            if (!$SkipPerf) {
+                Build-Harness Perf
+                Invoke-Harness Perf seed @('seed','0','w4','1','None')
+                if ($failed.Count) { throw 'w4_seed_failed' }
+                $cases = @('1-None','4-None','4-Gzip')
+                if ($DorisVersion -eq '4.1.3') { $cases += '4-Zstd' }
+                foreach ($round in 0..$Runs) {
+                    foreach ($case in $cases) {
+                        $readers,$codec = $case.Split('-')
+                        Invoke-Harness Perf "matrix-$round-$case" @('current','0','w4',$readers,$codec)
+                    }
+                    if ($round -eq 0 -and $failed.Count -eq $cases.Count) { throw 'all_warmups_failed' }
+                }
+            }
+            if ($W5) {
+                if (!$started.Contains($oracle) -or $oracle -ne "lw-ora-$id") { throw 'unknown_test_container' }
+                # Only grant the role probe on this disposable PDB. Never infer a
+                # primary role when the effective database user lacks this view.
+                @'
+WHENEVER SQLERROR EXIT FAILURE
+ALTER SESSION SET CONTAINER=FREEPDB1;
+GRANT SELECT ON SYS.V_$DATABASE TO LW_QA;
+EXIT
+'@ | docker exec -i $oracle sqlplus -s "/ as sysdba"
+                if ($LASTEXITCODE) { throw 'test_role_probe_grant_failed' }
+                if ($ReplyHistory) {
+                    $setting = docker exec $doris curl -fsS -X POST 'http://127.0.0.1:8040/api/update_config?enable_stream_load_record=true'
+                    if ($LASTEXITCODE -ne 0 -or ($setting | ConvertFrom-Json).status -ne 'OK') { throw 'history_enable_failed' }
+                    Set-TemporaryHistoryRate 1 200
+                }
+                Build-Harness W5
+                $replicaArgs = @((Join-Path $root 'src/LetheWake.Host.Cli/bin/Release/net11.0/lethewake.dll'))
+                if ($ReplyHistory) { $replicaArgs += '--reply-history' }
+                if ($ReplicaBrowser) { $replicaArgs += Join-Path $root 'tests/Compatibility/replica.cjs' }
+                Invoke-Harness W5 replica $replicaArgs
+            }
+            Build-Harness W4
+            Invoke-Harness W4 snapshot @($DorisVersion)
+            continue
+        }
         if ($WideStatusCatalog) {
             Invoke-WideBenchmark
             continue

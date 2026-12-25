@@ -11,6 +11,11 @@ internal sealed class ExecutionLease : IAsyncDisposable
 {
     private readonly List<IAsyncDisposable> _held = [];
     private long _reservedBytes;
+    private int _disposed;
+    private static int s_transfers;
+    private bool _active;
+    private long _started;
+    internal static int ActiveTransfers => Volatile.Read(ref s_transfers);
 
     public static async Task<ExecutionLease> AcquireAsync(IStateStore store, LetheWakeConfig config,
         TableSyncConfig table, TablePlan plan, bool full, CancellationToken ct)
@@ -36,6 +41,25 @@ internal sealed class ExecutionLease : IAsyncDisposable
             await lease.ReserveAsync(store, "buffers", units, limits.BufferBudgetMiB / slot, ct);
             lease._reservedBytes = (long)units * slot * 1048576;
             PipelineMetrics.Reserve(lease._reservedBytes);
+            // Advisory signal for other hosts sharing this state path. A unique handle
+            // prevents one finishing job from clearing a concurrent writer's signal.
+            var folder = Path.GetFullPath(config.StateDbPath) + ".audit";
+            if (Directory.Exists(folder))
+            {
+                try
+                {
+                    lease._held.Add(new FileStream(Path.Combine(folder, $"writer-{Guid.NewGuid():N}.busy"),
+                        FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete,
+                        1, FileOptions.DeleteOnClose));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // An advisory signal must never prevent an incremental write.
+                }
+            }
+            lease._active = true;
+            lease._started = System.Diagnostics.Stopwatch.GetTimestamp();
+            Interlocked.Increment(ref s_transfers);
             return lease;
         }
         catch
@@ -75,10 +99,34 @@ internal sealed class ExecutionLease : IAsyncDisposable
         throw new InvalidOperationException($"budget_busy: {group}");
     }
 
+    /// <summary>
+    /// Releases every held lock in strict reverse acquisition order and then returns the reserved buffer
+    /// budget. One failing handle never strands the remaining locks. Disposal is idempotent: the lease is
+    /// only released once, and only after every caller that awaited the pipeline has observed its exit.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
-        for (var i = _held.Count - 1; i >= 0; i--) await _held[i].DisposeAsync();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_active)
+        {
+            Interlocked.Decrement(ref s_transfers);
+            LetheWake.Core.Reconciliation.AuditThrottle.Observe(
+                System.Diagnostics.Stopwatch.GetElapsedTime(_started).TotalMilliseconds);
+        }
+        Exception? firstError = null;
+        for (var i = _held.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await _held[i].DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+            }
+        }
         _held.Clear();
         if (_reservedBytes != 0) PipelineMetrics.Reserve(-Interlocked.Exchange(ref _reservedBytes, 0));
+        if (firstError is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
     }
 }

@@ -11,6 +11,28 @@ public static class DorisLoadSqlWriter
         new($"SHOW STREAM LOAD FROM {NameGuard.QuoteBacktick(database, "database")} WHERE LABEL = @label",
             [new SqlParam("@label", label)]);
 
+    /// <summary>
+    /// Exact-label transaction lookup. SHOW TRANSACTION is a read-only, label-scoped FE query; it
+    /// complements (never replaces) row-count evidence from a load response or SHOW STREAM LOAD.
+    /// </summary>
+    public static SqlStatement WriteShowTransaction(string database, string label) =>
+        new($"SHOW TRANSACTION FROM {NameGuard.QuoteBacktick(database, "database")} WHERE LABEL = @label",
+            [new SqlParam("@label", label)]);
+
+    /// <summary>Lists every BE and its metadata; callers must not assume a single FE proves cluster capability.</summary>
+    public static SqlStatement WriteShowBackends() => new("SHOW BACKENDS", []);
+
+    /// <summary>Read-only target metadata probe. The result is used for root-cause classification only.</summary>
+    public static SqlStatement WriteDescribeTable(string database, string table) =>
+        new($"DESC {NameGuard.QuoteBacktick(database, "database")}.{NameGuard.QuoteBacktick(table, "table")}", []);
+
+    /// <summary>
+    /// Read-only partition metadata probe. Used only to verify a configured partition column;
+    /// never executes DDL and never accepts an unvalidated identifier.
+    /// </summary>
+    public static SqlStatement WriteShowCreateTable(string database, string table) =>
+        new($"SHOW CREATE TABLE {NameGuard.QuoteBacktick(database, "database")}.{NameGuard.QuoteBacktick(table, "table")}", []);
+
     public static SqlStatement WriteTemporaryPartitions(string database, string table) =>
         new($"SHOW TEMPORARY PARTITIONS FROM {NameGuard.QuoteBacktick(database, "database")}.{NameGuard.QuoteBacktick(table, "table")}", []);
 

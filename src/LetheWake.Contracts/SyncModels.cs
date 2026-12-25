@@ -196,12 +196,20 @@ public sealed record DorisSinkConfig
     public string Password { get; init; } = string.Empty;
     public string? PasswordEnv { get; init; }
     public CompressionKind Compression { get; init; } = CompressionKind.Zstd;
+    /// <summary>
+    /// Optional run-level compression selection mode (append-only). <c>null</c> keeps the legacy explicit behavior
+    /// of <see cref="Compression"/> for old configurations; <see cref="CompressionSelectionMode.Auto"/> asks for a
+    /// run-level negotiated, positively verified algorithm. Existing enum values and defaults are unchanged.
+    /// </summary>
+    public CompressionSelectionMode? CompressionMode { get; init; }
     public int MaxRetries { get; init; } = 3;
     public int HttpTimeoutSeconds { get; init; } = 300;
 }
 
 public sealed record TableSyncConfig
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VerificationPolicy? Verification { get; init; }
     [JsonIgnore]
     public string? TargetName { get; init; }
     [JsonIgnore]
@@ -253,6 +261,12 @@ public sealed record TableSyncConfig
     public int MaxBatchBytes { get; init; } = 32 * 1024 * 1024;
     public int LookbackSeconds { get; init; } = 120;
     public List<string> DownstreamMaterializedViews { get; init; } = [];
+    /// <summary>
+    /// Optional explicit per-column mapping decisions (append-only W3). An empty list is the legacy
+    /// behaviour and is omitted from typed V1 JSON/migration; a non-empty list participates in the
+    /// protected mapping hash in canonical SourceColumn order.
+    /// </summary>
+    public List<MappingOverride> MappingOverrides { get; init; } = [];
 }
 
 /// <summary>
@@ -345,6 +359,12 @@ public sealed record SyncWatermark(
     public string? PreviousPosition { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OutputFingerprint { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ObservedMinSequence { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ObservedMaxSequence { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ObservedRowCount { get; init; }
 }
 
 public sealed record StoredWatermarkEntry(
@@ -417,7 +437,10 @@ public sealed record SyncRunReport(
 {
     public long RowsSkippedByTransform { get; init; }
     public long RowsEmitted { get; init; } = RowsLoaded;
+    // V1 compatibility: this counts accepted load receipts, not reconciled rows.
     public long RowsVerified => RowsLoaded;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VerificationOutcome? Verification { get; init; }
     public string? DecisionDigest { get; init; }
 }
 

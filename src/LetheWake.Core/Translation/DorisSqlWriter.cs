@@ -1,5 +1,6 @@
 using System.Text;
 using LetheWake.Contracts;
+using LetheWake.Core.Mapping;
 
 namespace LetheWake.Core.Translation;
 
@@ -131,13 +132,66 @@ public static class DorisSqlWriter
     /// <summary>
     /// Generates an Apache Doris 4.x Unique Key (Merge-on-Write) CREATE TABLE DDL from a canonical TableSchema.
     /// Places key columns first (required by Doris) and appends AUTO PARTITION BY RANGE when PartitionColumn is set.
+    /// The DDL is only generated; this method never executes it.
+    /// <para>
+    /// The two-argument <paramref name="schema"/> overload is the W1-F default path: it resolves the
+    /// numeric mapping from the raw E-side <see cref="TableSchema"/> metadata and then applies the
+    /// same double-gated <see cref="MappingResolutionRules.RequireDdlDecisions(TableSchema, MappingResolutionReport)"/>
+    /// check as the report overload. A NeedsConfirmation candidate or Blocked column therefore
+    /// never reaches DDL text. Both overloads finish with <see cref="DdlTypeValidator.ValidateAndNormalize"/>;
+    /// only the canonical whitelist spelling of each decided target type is emitted.
+    /// </para>
     /// </summary>
     public static string WriteCreateTableDdl(string database, TableSyncConfig config, TableSchema schema)
     {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(config);
+        if (config.MappingOverrides is { Count: > 0 })
+        {
+            // W3: the saved operator mapping is part of the CREATE TABLE truth. Resolve the
+            // projected schema with the same gate used by the runtime encoder; the explicit
+            // report overload (full source schema + caller report) keeps its original semantics.
+            var projected = MappingExecutionPolicy.ProjectSchema(schema, config);
+            var decisions = MappingExecutionPolicy.RequireDecisionsForTable(schema, config, null, CancellationToken.None);
+            return WriteCreateTableDdlCore(database, config, projected, decisions);
+        }
+
+        var report = NumericMappingDecisionResolver.Default.Resolve(schema, null, CancellationToken.None);
+        return WriteCreateTableDdl(database, config, schema, report);
+    }
+
+    /// <summary>
+    /// Generates CREATE TABLE DDL from an explicit E→F mapping report. The report is validated
+    /// against the ORIGINAL source <paramref name="schema"/> through
+    /// <see cref="MappingResolutionRules.RequireDdlDecisions(TableSchema, MappingResolutionReport)"/>
+    /// (column count/order/equality, precision/scale and fingerprint included) before any type text
+    /// is used. The resulting decisions then pass <see cref="DdlTypeValidator.ValidateAndNormalize"/>,
+    /// which re-checks every target type against the restricted Doris type whitelist and source
+    /// semantics and supplies the normalized type text that reaches the DDL.
+    /// </summary>
+    public static string WriteCreateTableDdl(string database, TableSyncConfig config, TableSchema schema,
+        MappingResolutionReport report)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        var decisions = MappingResolutionRules.RequireDdlDecisions(schema, report);
+        var normalized = DdlTypeValidator.ValidateAndNormalize(schema, decisions);
+        return WriteCreateTableDdlCore(database, config, schema, normalized);
+    }
+
+    private static string WriteCreateTableDdlCore(string database, TableSyncConfig config, TableSchema schema,
+        IReadOnlyList<MappingDecision> decisions)
+    {
+        ArgumentNullException.ThrowIfNull(config);
         var qualifiedTable = FormatObject(database, config.TargetTable);
 
         var keyNames = TargetKey.Resolve(config, schema);
         var projection = SchemaFingerprint.Project(schema, config);
+
+        var decisionsByName = new Dictionary<string, MappingDecision>(StringComparer.Ordinal);
+        foreach (var decision in decisions)
+        {
+            decisionsByName[decision.SourceColumn] = decision;
+        }
 
         // Doris requires UNIQUE KEY columns to appear first in the column list in the same order.
         var byName = projection.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
@@ -161,7 +215,15 @@ public static class DorisSqlWriter
         {
             var c = orderedColumns[i];
             var isKey = keyNames.Contains(c.Name, StringComparer.OrdinalIgnoreCase);
-            var dorisType = MapToDorisType(c);
+            if (!decisionsByName.TryGetValue(c.Name, out var decision))
+            {
+                throw new InvalidOperationException(
+                    $"{MappingResolutionCodes.NotDecided}: column '{c.Name}' has no decided mapping for the DDL projection");
+            }
+
+            // DdlTypeValidator already parsed this text through DorisTargetTypes and replaced it
+            // with the canonical spelling; the raw report TargetType never reaches this line.
+            var dorisType = decision.TargetType;
             var nullClause = isKey || !c.Nullable ? "NOT NULL" : "NULL";
             var comma = i < orderedColumns.Count - 1 ? "," : string.Empty;
             sb.AppendLine($"    {NameGuard.QuoteBacktick(c.Name, "column")} {dorisType} {nullClause}{comma}");
@@ -297,36 +359,6 @@ public static class DorisSqlWriter
         }
 
         return list;
-    }
-
-    private static string MapToDorisType(ColumnSchema column)
-    {
-        return column.CanonicalType switch
-        {
-            CanonicalType.Boolean => "BOOLEAN",
-            CanonicalType.Int32 => "INT",
-            CanonicalType.Int64 => "BIGINT",
-            CanonicalType.Double => "DOUBLE",
-            CanonicalType.Date => "DATE",
-            CanonicalType.DateTime => "DATETIME(6)",
-            CanonicalType.Decimal => FormatDecimalType(column.Precision, column.Scale),
-            CanonicalType.Binary => "STRING",
-            _ => column.MaxLength is > 0 and <= 65533
-                ? $"VARCHAR({Math.Clamp(column.MaxLength.Value * 2, 64, 65533)})"
-                : "STRING"
-        };
-    }
-
-    private static string FormatDecimalType(int? precision, int? scale)
-    {
-        if (precision is not (>= 1 and <= 38) || scale is not (>= 0 and <= 38))
-        {
-            throw new InvalidOperationException("decimal_mapping_requires_explicit_precision");
-        }
-
-        var p = Math.Max(precision.Value, scale.Value);
-        var s = scale.Value;
-        return $"DECIMAL({p}, {s})";
     }
 
     private static string FormatObject(string database, string name)

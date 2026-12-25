@@ -1,3 +1,25 @@
+// Evidence hashes can repeat when the ledger empties. Order requests within this
+// workspace instead, sharing one loader between polling and recovery refreshes.
+export function createTableLoader(state, failedLoads, readTables) {
+  let latest = 0;
+  return async () => {
+    const request = ++latest;
+    const project = state.overview?.projectName;
+    const current = () => request === latest && project === state.overview?.projectName;
+    try {
+      const rows = await readTables();
+      if (!current()) return false;
+      if (!Array.isArray(rows)) throw new Error('invalid_tables_response');
+      state.tables = rows;
+      failedLoads.delete('table');
+      return true;
+    } catch {
+      if (current()) failedLoads.add('table');
+      return false;
+    }
+  };
+}
+
 // Inspection reports contain counts only for mismatches. Never substitute
 // the throughput of a sync job for a partition's source/target totals.
 export function inspectionKind(report) {
@@ -122,7 +144,7 @@ export function routeFromHash(hash) {
   if (page === 'pipelines' || page === 'wides') return { page };
   const tabs =
     page === 'table'
-      ? ['runs', 'inspections', 'schema', 'preview']
+      ? ['runs', 'inspections', 'mapping', 'recovery', 'replica', 'audit', 'schema', 'preview']
       : page === 'wide'
         ? ['preview', 'runs', 'sql']
         : [];
@@ -185,6 +207,85 @@ export function coveredByNewer(reports, day) {
 export function awaitingRefresh(row) {
   return !row.openBatches?.length && row.pending?.length > 0 &&
     row.pending.every(item => item.kind === 'Refresh' && item.state === 'Submitted');
+}
+
+// Recovery evidence summary is the single source of truth for every count on every
+// console surface. The server classifies each batch from evidence, so this function must
+// not re-adjudicate by local ledger stage. Unknown is a subset of pending review, verified
+// rows stay null when unknown, and archived/operations are separate named counts. Only an
+// old server without recoverySummary falls back to the legacy openBatches reading.
+export function batchSummary(openBatches = [], pending = [], recoverySummary = null) {
+  const batches = Array.isArray(openBatches) ? openBatches : [];
+  const operations = Array.isArray(pending) ? pending : [];
+  const count = (value, fallback = 0) => {
+    const parsed = value === null || value === undefined || value === '' ? NaN : Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  if (recoverySummary && typeof recoverySummary === 'object') {
+    const pendingReviewCount = count(recoverySummary.pendingReviewCount);
+    // UnknownCount is a strict subset of PendingReviewCount. Conflict and failed counts
+    // are independent; pending operations are not batches and never join any of them.
+    const unknownCount = count(recoverySummary.unknownCount);
+    const conflictCount = count(recoverySummary.conflictCount);
+    const failedCount = count(recoverySummary.failedCount);
+    const pendingOperationCount = count(recoverySummary.pendingOperationCount);
+    const unresolvedCount = count(
+      recoverySummary.unresolvedBatchCount,
+      pendingReviewCount + conflictCount + failedCount,
+    );
+    const verifiedRowsUnknownCount = count(recoverySummary.verifiedRowsUnknownCount);
+    // A missing verified row count stays null; it is never replaced by zero. The known
+    // lower bound remains separate.
+    const rows = recoverySummary.verifiedRows;
+    const verifiedRows =
+      verifiedRowsUnknownCount > 0 || rows === null || rows === undefined || rows === '' ? null : Number(rows);
+    return {
+      totalCount: count(recoverySummary.totalBatches),
+      verifiedCount: count(recoverySummary.verifiedCount),
+      archivedCount: count(recoverySummary.archivedCount),
+      verifiedRows: Number.isFinite(verifiedRows) ? verifiedRows : null,
+      verifiedRowsKnown: count(recoverySummary.verifiedRowsKnown),
+      verifiedRowsUnknownCount,
+      expectedRows: count(recoverySummary.expectedRows),
+      evidenceStateVersion: recoverySummary.evidenceStateVersion ?? null,
+      pendingReviewCount,
+      unknownCount,
+      conflictCount,
+      failedCount,
+      unresolvedCount,
+      pendingOperationCount,
+      // Aggregate only; surfaces show pending review batches and pending operations separately.
+      pendingTotal: unresolvedCount + pendingOperationCount,
+    };
+  }
+  const isVerified = (batch) => String(batch?.stage ?? '').toLowerCase() === 'verified';
+  const verified = batches.filter(isVerified);
+  const unresolved = batches.filter((batch) => !isVerified(batch));
+  let known = 0;
+  let unknown = 0;
+  for (const batch of verified) {
+    const rows = batch?.loadedRows;
+    const value = rows === null || rows === undefined || rows === '' ? NaN : Number(rows);
+    if (Number.isFinite(value)) known += value;
+    else unknown += 1;
+  }
+  return {
+    totalCount: batches.length,
+    verifiedCount: verified.length,
+    archivedCount: verified.length,
+    verifiedRows: unknown === 0 ? known : null,
+    verifiedRowsKnown: known,
+    verifiedRowsUnknownCount: unknown,
+    expectedRows: batches.reduce((sum, batch) => sum + count(batch?.expectedRows), 0),
+    evidenceStateVersion: null,
+    pendingReviewCount: unresolved.length,
+    unknownCount: null,
+    conflictCount: null,
+    failedCount: null,
+    unresolvedCount: unresolved.length,
+    pendingOperationCount: operations.length,
+    pendingTotal: unresolved.length + operations.length,
+  };
 }
 
 export function refreshRequested(task, views) {

@@ -148,6 +148,13 @@ public sealed partial class SqliteStateStore : IRecoveryInventory, ITargetHistor
             {
                 await ExecuteAsync(tx, identity, SqliteSqlWriter.FinishOperation, ct, ("$key", commit.FinishedRepair));
             }
+            if (commit.Report.Mode == SyncMode.Incremental && commit.Report.Verification is { } outcome)
+            {
+                var sql = outcome.State == VerificationState.Deferred ?
+                    VerificationStateSqlWriter.Defer : VerificationStateSqlWriter.Done;
+                await using var finish = Command(tx.Connection!, tx, identity, sql);
+                await finish.ExecuteNonQueryAsync(ct);
+            }
             await ExecuteAsync(tx, identity, SqliteSqlWriter.CloseBatches, ct, ("$temp", commit.TemporaryPartition));
         }, ct);
 

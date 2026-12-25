@@ -1,5 +1,6 @@
 using LetheWake.Contracts;
 using LetheWake.Contracts.Plugins.V1;
+using LetheWake.Core.Mapping;
 
 namespace LetheWake.Core.Plugins;
 
@@ -14,31 +15,176 @@ internal interface IBatchTarget : IAsyncDisposable
     Task<BatchResponse> SendAsync(TransferBatch batch, ReadOnlyMemory<byte> payload, CancellationToken ct);
     Task<BatchResponse> QueryAsync(string label, CancellationToken ct);
 
-    static IBatchTarget Open(LetheWakeConfig config, TableSyncConfig table, IProvider provider) => provider switch
+    static IBatchTarget Open(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        IProvider provider,
+        CompressionNegotiationResult? negotiatedCompression = null) => provider switch
     {
-        BuiltInTarget builtin => new DorisBatchTarget(builtin.Adapter, config.Doris, table),
+        BuiltInTarget builtin => new DorisBatchTarget(builtin.Adapter, config.Doris, table, negotiatedCompression),
         ISinkConnector connector => new ExternalBatchTarget(connector.Open(config.Connections[table.TargetName!]), table,
             connector.Descriptor.Id),
         _ => throw new InvalidOperationException("plugin_capability_unsupported: write")
     };
+
+    /// <summary>
+    /// Optional target-readiness capability bridge. Old plugins and test doubles that do not
+    /// implement <see cref="ITargetReadinessProbe"/> return null (unknown), never a fabricated
+    /// ready/blocked result; existing required interface members and the v1 ABI stay unchanged.
+    /// </summary>
+    static async Task<TargetReadinessFacts?> ProbeReadinessAsync(
+        LetheWakeConfig config,
+        TableSyncConfig table,
+        TableSchema? expectedSchema,
+        IProvider provider,
+        CancellationToken ct)
+    {
+        if (provider is BuiltInTarget builtIn && builtIn.Adapter is ITargetReadinessProbe probe)
+        {
+            return await probe.ProbeTargetReadinessAsync(config.Doris, table, expectedSchema, ct);
+        }
+
+        return null;
+    }
 }
 
-internal sealed record BatchResponse(StreamLoadResult Receipt, WriteReceipt? Evidence = null);
-
-internal sealed class DorisBatchTarget(IDorisSink sink, DorisSinkConfig config, TableSyncConfig table) : IBatchTarget
+/// <summary>
+/// W3 optional batch-target capability: a target whose encoder can consume the resolved,
+/// normalized mapping decisions. Existing plugin targets keep the legacy <see cref="IBatchTarget"/>
+/// ABI and simply do not implement this interface.
+/// </summary>
+internal interface IMappingAwareBatchTarget
 {
+    IBatchEncoder Encoder(IReadOnlyList<MappingDecision> decisions);
+}
+
+/// <summary>Positions one resolved MappingDecision beside every row value before encoding.</summary>
+internal sealed class MappedDorisBatchEncoder(DorisRowEncoder inner, IReadOnlyList<MappingDecision> decisions)
+    : IBatchEncoder
+{
+    public int WrittenBytes => inner.WrittenBytes;
+    public void AppendRow(RowRecord row) => inner.AppendRow(row, decisions);
+    public IEncodedBatch Detach() => inner.DetachPooledRaw();
+    public void Dispose() => inner.Dispose();
+}
+
+internal sealed record BatchResponse(
+    StreamLoadResult Receipt,
+    WriteReceipt? Evidence = null,
+    BatchTransportOutcome? Transport = null);
+
+internal sealed class DorisBatchTarget(
+    IDorisSink sink,
+    DorisSinkConfig config,
+    TableSyncConfig table,
+    CompressionNegotiationResult? negotiatedCompression = null)
+    : IBatchTarget, IEvidenceAwareBatchSink, IMappingAwareBatchTarget
+{
+    // Fail closed before the encoder: only a result accepted by the frozen single compression gate
+    // can reach DorisRowEncoder. Explicit legacy values pass unchanged; undefined numeric values and
+    // unverified Auto results are rejected before the compressor is touched. An Auto configuration
+    // opened without a RunCompressionResolver result is never silently sent as the legacy Zstd default.
+    private readonly CompressionKind _effectiveCompression = Effective(config, negotiatedCompression);
+
+    private static CompressionKind Effective(DorisSinkConfig config, CompressionNegotiationResult? negotiatedCompression)
+    {
+        if (negotiatedCompression is not null)
+        {
+            return DorisCompressionGate.RequireUsable(negotiatedCompression);
+        }
+
+        if (config.CompressionMode == CompressionSelectionMode.Auto)
+        {
+            throw new InvalidOperationException("compression_not_negotiated");
+        }
+
+        return DorisCompressionGate.RequireUsable(
+            CompressionNegotiationRules.ForExplicit(config.Compression));
+    }
+
     public IPartitionInspector Inspector { get; } = new DorisPartitions(sink, config, table);
     public bool Concurrent => true;
     public string ProviderId => BuiltInIds.Doris;
-    public IBatchEncoder Encoder() => new DorisRowEncoder(Math.Min(table.MaxBatchBytes, 256 * 1024));
-    public IEncodedBatch? Prepare(IEncodedBatch input) => config.Compression == CompressionKind.None
-        ? null : DorisRowEncoder.CompressPooled(input.Memory.Span, config.Compression);
+    public IBatchEncoder Encoder()
+    {
+        var encoder = new DorisRowEncoder(Math.Min(table.MaxBatchBytes, 256 * 1024));
+        if (table.ResolvedSchema is not null)
+        {
+            // The target table's saved mapping is part of its wire contract. Any target with a
+            // resolved schema gets decisions up front; unresolved / invalid columns throw here
+            // before a single row (or preview byte) is encoded, never silently falling back to
+            // the legacy untyped encoder.
+            var decisions = MappingExecutionPolicy.RequireDecisionsForTable(
+                table.ResolvedSchema, table, null, CancellationToken.None);
+            return new MappedDorisBatchEncoder(encoder, decisions);
+        }
 
-    public async Task<BatchResponse> SendAsync(TransferBatch batch, ReadOnlyMemory<byte> payload, CancellationToken ct) =>
-        new(await sink.WriteStreamLoadAsync(config, table, payload, batch.Label, config.Compression, batch.TemporaryPartition, ct));
+        return encoder;
+    }
 
-    public async Task<BatchResponse> QueryAsync(string label, CancellationToken ct) =>
-        new(await sink.QueryLoadAsync(config, label, ct));
+    IBatchEncoder IMappingAwareBatchTarget.Encoder(IReadOnlyList<MappingDecision> decisions)
+    {
+        ArgumentNullException.ThrowIfNull(decisions);
+        return new MappedDorisBatchEncoder(
+            new DorisRowEncoder(Math.Min(table.MaxBatchBytes, 256 * 1024)), decisions);
+    }
+
+    public IEncodedBatch? Prepare(IEncodedBatch input) => _effectiveCompression == CompressionKind.None
+        ? null : DorisRowEncoder.CompressPooled(input.Memory.Span, _effectiveCompression);
+
+    public CompressionKind EffectiveCompression => _effectiveCompression;
+
+    public async Task<BatchResponse> SendAsync(TransferBatch batch, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        var outcome = await SendWithEvidenceAsync(batch, payload, ct);
+        return new BatchResponse(outcome.Receipt, Transport: outcome);
+    }
+
+    public async Task<BatchResponse> QueryAsync(string label, CancellationToken ct)
+    {
+        var outcome = await QueryWithEvidenceAsync(label, ct);
+        return new BatchResponse(outcome.Receipt, Transport: outcome);
+    }
+
+    public async Task<BatchTransportOutcome> SendWithEvidenceAsync(
+        TransferBatch batch, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        var outcome = await Pipeline.BatchDelivery.SendAsync(sink, config, table, payload, batch.Label,
+            _effectiveCompression, batch.TemporaryPartition, ct);
+        return outcome with
+        {
+            CountsVerified = outcome.CountsVerified &&
+                DorisTransportEvidenceRules.MatchesExpected(outcome.Receipt, batch.ExpectedRows)
+        };
+    }
+
+    public async Task<BatchTransportOutcome> QueryWithEvidenceAsync(string label, CancellationToken ct) =>
+        sink is IDorisTransportDetailProvider detail
+            ? await detail.QueryLoadDetailedAsync(config, label, ct)
+            : Legacy(await sink.QueryLoadAsync(config, label, ct), BatchEvidenceSource.LoadStateQuery);
+
+    /// <summary>Fallback when an older sink has no detailed-observation capability.</summary>
+    internal static BatchTransportOutcome Legacy(StreamLoadResult receipt, BatchEvidenceSource source) => new()
+    {
+        Receipt = receipt,
+        Source = source,
+        RemoteStateRaw = receipt.Message == "load_label_mismatch" ? null : receipt.Status,
+        Rows = RowsOf(receipt),
+        IsAmbiguous = receipt.State is LoadState.Pending or LoadState.Committed,
+        CountsVerified = DorisTransportEvidenceRules.CountsObserved(receipt)
+    };
+
+    private static BatchRowCounts? RowsOf(StreamLoadResult receipt) =>
+        receipt.LoadedRows.HasValue || receipt.FilteredRows.HasValue || receipt.TotalRows.HasValue ||
+        receipt.UnselectedRows.HasValue
+            ? new BatchRowCounts
+            {
+                LoadedRows = receipt.LoadedRows,
+                FilteredRows = receipt.FilteredRows,
+                TotalRows = receipt.TotalRows,
+                UnselectedRows = receipt.UnselectedRows
+            }
+            : null;
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

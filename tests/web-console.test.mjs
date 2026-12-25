@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { explainFailure, state, taskSummary } from '../src/LetheWake.Host.Web/wwwroot/ui.js';
 import {
   actionReason, canEdit, wideReason, headersFor, isVisible, optionMarkup, optionValue, strategies,
 } from '../src/LetheWake.Host.Web/wwwroot/plugins.js';
 import {
   awaitingRefresh,
+  batchSummary,
+  createTableLoader,
   coveredByNewer,
   downstream,
   materializedViewState,
@@ -202,6 +205,10 @@ test('Deep links retain names and only accept tabs available on the current page
     tab: 'inspections',
   });
   assert.equal(routeFromHash('#wide/order_view/schema').tab, 'preview');
+  assert.deepEqual(routeFromHash('#table/' + encodeURIComponent(name) + '/replica'), {
+    page: 'table', name, tab: 'replica',
+  });
+  assert.equal(routeFromHash('#wide/order_view/replica').tab, 'preview');
   assert.equal(routeFromHash('#table/%ZZ/runs').page, 'overview');
 });
 
@@ -320,4 +327,189 @@ test('A saved summary follows language changes without resubmitting or hiding le
   } finally {
     state.messages = original;
   }
+});
+// The server's evidence classification is the single source for every console count.
+// Local ledger stage/operations passed alongside it must not change the outcome.
+const summary13 = {
+  totalBatches: 13,
+  verifiedCount: 3,
+  archivedCount: 0,
+  verifiedRows: 150000,
+  verifiedRowsKnown: 150000,
+  verifiedRowsUnknownCount: 0,
+  expectedRows: 650000,
+  pendingReviewCount: 10,
+  unknownCount: 9,
+  conflictCount: 0,
+  failedCount: 0,
+  unresolvedBatchCount: 10,
+  pendingOperationCount: 0,
+  evidenceStateVersion: 'a'.repeat(64),
+};
+// Deliberately disagree with the old stage-based view to prove recoverySummary wins.
+const legacyBatches = Array.from({ length: 13 }, (_, i) => ({
+  label: 'w3e2e__' + String(i + 1).padStart(2, '0'),
+  stage: i < 4 ? 'Verified' : 'Dispatched',
+  expectedRows: 50000,
+  loadedRows: i < 4 ? 50000 : null,
+}));
+const legacyPending = [{ kind: 'Refresh', state: 'Waiting' }];
+
+test('Server evidence summary drives the 13-batch 3/10 -> 4/9 reading and never counts unknown twice', () => {
+  const before = batchSummary(legacyBatches, legacyPending, summary13);
+  assert.equal(before.totalCount, 13);
+  assert.equal(before.verifiedCount, 3);
+  assert.equal(before.archivedCount, 0);
+  assert.equal(before.verifiedRows, 150000);
+  assert.equal(before.verifiedRowsKnown, 150000);
+  assert.equal(before.verifiedRowsUnknownCount, 0);
+  assert.equal(before.pendingReviewCount, 10);
+  assert.equal(before.unknownCount, 9);
+  assert.equal(before.unresolvedCount, 10);
+  assert.equal(before.pendingOperationCount, 0);
+  assert.equal(before.pendingTotal, 10);
+  assert.equal(before.evidenceStateVersion, 'a'.repeat(64));
+  // unknown (9) is a subset of pending review (10), never an additional count.
+  assert.ok(before.unknownCount <= before.pendingReviewCount);
+  assert.equal(before.verifiedCount + before.unresolvedCount, before.totalCount);
+
+  const after = batchSummary(legacyBatches, legacyPending, {
+    ...summary13,
+    verifiedCount: 4,
+    verifiedRows: 200000,
+    verifiedRowsKnown: 200000,
+    pendingReviewCount: 9,
+    unresolvedBatchCount: 9,
+    evidenceStateVersion: 'b'.repeat(64),
+  });
+  assert.equal(after.verifiedCount, 4);
+  assert.equal(after.verifiedRows, 200000);
+  assert.equal(after.pendingReviewCount, 9);
+  assert.equal(after.unknownCount, 9);
+  assert.equal(after.unresolvedCount, 9);
+  assert.equal(after.pendingOperationCount, 0);
+  assert.equal(after.pendingTotal, 9);
+  assert.equal(after.verifiedCount + after.unresolvedCount, after.totalCount);
+  assert.notEqual(after.evidenceStateVersion, before.evidenceStateVersion);
+});
+
+test('Conflict, failed and independent pending operations stay separate; missing verified rows stay null', () => {
+  const summary = batchSummary([], [], {
+    ...summary13,
+    archivedCount: 1,
+    verifiedRows: null,
+    verifiedRowsKnown: 50000,
+    verifiedRowsUnknownCount: 1,
+    pendingReviewCount: 6,
+    unknownCount: 4,
+    conflictCount: 2,
+    failedCount: 2,
+    unresolvedBatchCount: 10,
+    pendingOperationCount: 2,
+    evidenceStateVersion: 'c'.repeat(64),
+  });
+  assert.equal(summary.totalCount, 13);
+  assert.equal(summary.verifiedCount, 3);
+  assert.equal(summary.archivedCount, 1);
+  assert.equal(summary.pendingReviewCount, 6);
+  assert.equal(summary.unknownCount, 4);
+  assert.equal(summary.conflictCount, 2);
+  assert.equal(summary.failedCount, 2);
+  assert.equal(summary.unresolvedCount, 10);
+  assert.equal(summary.pendingOperationCount, 2);
+  // Aggregate only: 10 unresolved batches plus 2 independent operations, never one counter.
+  assert.equal(summary.pendingTotal, 12);
+  assert.equal(summary.verifiedCount + summary.unresolvedCount, summary.totalCount);
+  // A verified batch with no established row count is never summed as zero rows.
+  assert.equal(summary.verifiedRows, null);
+  assert.equal(summary.verifiedRowsKnown, 50000);
+  assert.equal(summary.verifiedRowsUnknownCount, 1);
+});
+
+test('An old server without recoverySummary keeps the openBatches fallback', () => {
+  const legacy = batchSummary(
+    [
+      { stage: 'Verified', loadedRows: 50000, expectedRows: 50000 },
+      { stage: 'Dispatched', expectedRows: 50000 },
+    ],
+    [{ kind: 'Refresh', state: 'Submitted' }],
+  );
+  assert.equal(legacy.totalCount, 2);
+  assert.equal(legacy.verifiedCount, 1);
+  assert.equal(legacy.archivedCount, 1);
+  assert.equal(legacy.verifiedRows, 50000);
+  assert.equal(legacy.pendingReviewCount, 1);
+  assert.equal(legacy.unknownCount, null);
+  assert.equal(legacy.conflictCount, null);
+  assert.equal(legacy.failedCount, null);
+  assert.equal(legacy.pendingOperationCount, 1);
+  assert.equal(legacy.pendingTotal, 2);
+  assert.equal(legacy.evidenceStateVersion, null);
+  const missing = batchSummary([{ stage: 'Verified', loadedRows: null }], []);
+  assert.equal(missing.verifiedRows, null);
+  assert.equal(missing.verifiedRowsKnown, 0);
+  assert.equal(missing.verifiedRowsUnknownCount, 1);
+});
+
+test('table refresh accepts recurring empty and nonempty snapshots including fresh run fields', async () => {
+  const view = { tables: [] };
+  let rows;
+  const load = createTableLoader(view, new Set(), async () => rows);
+  for (const [runId, count] of [0, 10, 0, 0, 3, 9, 3].entries()) {
+    rows = [{ name: 'orders', latestRun: { runId },
+      recoverySummary: { evidenceStateVersion: String(count), pendingReviewCount: count } }];
+    assert.equal(await load(), true);
+    assert.deepEqual(view.tables, rows);
+  }
+});
+
+test('late table results cannot overwrite a newer success or hide a newer failure', async () => {
+  const view = { tables: [] };
+  const errors = new Set();
+  const requests = [];
+  const load = createTableLoader(view, errors,
+    () => new Promise((resolve, reject) => requests.push({ resolve, reject })));
+  const old = load(), lateError = load(), fresh = load();
+  requests[2].resolve([{ name: 'current' }]);
+  assert.equal(await fresh, true);
+  requests[0].resolve([{ name: 'stale' }]);
+  requests[1].reject(new Error('late'));
+  assert.deepEqual(await Promise.all([old, lateError]), [false, false]);
+  assert.equal(errors.has('table'), false);
+  const stale = load(), failed = load();
+  requests[4].reject(new Error('offline'));
+  assert.equal(await failed, false);
+  requests[3].resolve([]);
+  assert.equal(await stale, false);
+  assert.equal(errors.has('table'), true);
+  assert.deepEqual(view.tables, [{ name: 'current' }]);
+});
+
+test('a project change discards the previous project response even for identical table names', async () => {
+  const view = { overview: { projectName: 'one' }, tables: [] };
+  const load = createTableLoader(view, new Set(), async () =>
+    [{ name: 'orders', project: view.overview.projectName }]);
+  const old = load();
+  view.overview.projectName = 'two';
+  assert.equal(await old, false);
+  assert.deepEqual(view.tables, []);
+  assert.equal(await load(), true);
+  assert.deepEqual(view.tables, [{ name: 'orders', project: 'two' }]);
+});
+
+test('app.js shares one table loader between recovery and polling', () => {
+  const app = readFileSync(new URL('../src/LetheWake.Host.Web/wwwroot/app.js', import.meta.url), 'utf8');
+  assert.equal(app.match(/createTableLoader\(/g)?.length, 1);
+  assert.equal(app.match(/loadTables\(\)/g)?.length, 2);
+  assert.ok(app.includes("event.detail?.source === 'recovery'"));
+  assert.ok(app.includes('refreshTablesFromRecovery()'));
+  assert.ok(app.includes('render(true);'));
+  // The badge/summary surfaces use recoverySummary, never the stage-only legacy count.
+  const views = readFileSync(new URL('../src/LetheWake.Host.Web/wwwroot/views.js', import.meta.url), 'utf8');
+  const detail = readFileSync(new URL('../src/LetheWake.Host.Web/wwwroot/detail-tabs.js', import.meta.url), 'utf8');
+  assert.ok(views.includes('batchSummary(row.openBatches, row.pending, row.recoverySummary)'));
+  assert.ok(detail.includes('batchSummary(batches, pending, row.recoverySummary)'));
+  assert.ok(!views.includes('t(\'web.host.pending\''));
+  assert.ok(!detail.includes('t(\'web.host.pending\''));
+  assert.ok(!detail.includes('summary.pendingTotal'));
 });

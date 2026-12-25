@@ -10,6 +10,19 @@ namespace LetheWake.Core.Planning;
 
 public sealed record TablePlan(PipelineIdentity Identity, string SourceKey)
 {
+    internal static string LayoutHashFor(TableSyncConfig input, TableSyncConfig output, bool reconcileExisting) =>
+        TablePlan.Hash(new
+        {
+            Encoding = 1,
+            input.BatchRowCount,
+            input.MaxBatchBytes,
+            input.Parallelism,
+            input.WriteParallelism,
+            Input = input.Columns,
+            Output = output.Columns,
+            ReconcileExisting = reconcileExisting
+        });
+
     public string PipelineId => Identity.PipelineId;
     public string MappingHash => Identity.MappingHash;
     public string TargetKey => Identity.TargetKey;
@@ -70,32 +83,61 @@ public sealed record TablePlan(PipelineIdentity Identity, string SourceKey)
         }
         var (instance, owner) = externalSource ? (input!.InstanceId, null) : SourceIdentity(source!, table.SourceName);
         var sourceKey = externalSource ? Hash(new { instance }) : Hash(new { source!.Kind, instance });
-        var mapping = Hash(new
-        {
-            sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
-            table.SourceTable, target, config.Doris.Database, table.TargetTable,
-            Endpoints = string.IsNullOrWhiteSpace(config.Doris.ClusterId)
-                ? new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null }
-                : null,
-            table.PrimaryKeys, table.PartitionColumn, table.Columns, table.IncrementalStrategy, table.UpdateTimeColumn,
-            Log = mlog ? table.OracleMlogTable : null
-        });
+        // Keep the original object shape (and therefore every golden hash) for an empty override list.
+        // Only the non-empty branch adds the canonical override projection to the hash input.
+        var canonicalOverrides = CanonicalMappingOverrides(table.MappingOverrides);
+        var mapping = canonicalOverrides is null
+            ? Hash(new
+            {
+                sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
+                table.SourceTable, target, config.Doris.Database, table.TargetTable,
+                Endpoints = string.IsNullOrWhiteSpace(config.Doris.ClusterId)
+                    ? new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null }
+                    : null,
+                table.PrimaryKeys, table.PartitionColumn, table.Columns, table.IncrementalStrategy, table.UpdateTimeColumn,
+                Log = mlog ? table.OracleMlogTable : null
+            })
+            : Hash(new
+            {
+                sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
+                table.SourceTable, target, config.Doris.Database, table.TargetTable,
+                Endpoints = string.IsNullOrWhiteSpace(config.Doris.ClusterId)
+                    ? new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null }
+                    : null,
+                table.PrimaryKeys, table.PartitionColumn, table.Columns, table.IncrementalStrategy, table.UpdateTimeColumn,
+                Log = mlog ? table.OracleMlogTable : null,
+                MappingOverrides = canonicalOverrides
+            });
         // Preserve the original hash for a V1 pipeline and its equivalent V2 projection.
         if (externalSource || externalTarget || table.Transforms.Count != 0 || table.StrategyId == "full")
         {
             var dest = externalTarget ? config.Connections[table.TargetName!] : null;
-            mapping = Hash(new
-            {
-                Format = 2, sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
-                table.SourceTable, target, table.TargetTable, table.PrimaryKeys, table.PartitionColumn, table.Columns,
-                Strategy = table.StrategyId ?? table.IncrementalStrategy.ToString(), table.UpdateTimeColumn,
-                Log = mlog ? table.OracleMlogTable : null,
-                Source = externalSource ? ProviderIdentity(input!) : (object)BuiltInIds.ForSource(source!.Kind),
-                Target = externalTarget ? ProviderIdentity(dest!) : new { config.Doris.Database, Endpoints =
-                    string.IsNullOrWhiteSpace(config.Doris.ClusterId) ?
-                        new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null } : null },
-                Transforms = table.Transforms.Select(t => new { t.ProviderId, t.SemanticVersion, Options = Canonical(t.Options) })
-            });
+            mapping = canonicalOverrides is null
+                ? Hash(new
+                {
+                    Format = 2, sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
+                    table.SourceTable, target, table.TargetTable, table.PrimaryKeys, table.PartitionColumn, table.Columns,
+                    Strategy = table.StrategyId ?? table.IncrementalStrategy.ToString(), table.UpdateTimeColumn,
+                    Log = mlog ? table.OracleMlogTable : null,
+                    Source = externalSource ? ProviderIdentity(input!) : (object)BuiltInIds.ForSource(source!.Kind),
+                    Target = externalTarget ? ProviderIdentity(dest!) : new { config.Doris.Database, Endpoints =
+                        string.IsNullOrWhiteSpace(config.Doris.ClusterId) ?
+                            new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null } : null },
+                    Transforms = table.Transforms.Select(t => new { t.ProviderId, t.SemanticVersion, Options = Canonical(t.Options) })
+                })
+                : Hash(new
+                {
+                    Format = 2, sourceKey, Owner = string.IsNullOrWhiteSpace(table.SourceSchema) ? owner : table.SourceSchema,
+                    table.SourceTable, target, table.TargetTable, table.PrimaryKeys, table.PartitionColumn, table.Columns,
+                    Strategy = table.StrategyId ?? table.IncrementalStrategy.ToString(), table.UpdateTimeColumn,
+                    Log = mlog ? table.OracleMlogTable : null,
+                    Source = externalSource ? ProviderIdentity(input!) : (object)BuiltInIds.ForSource(source!.Kind),
+                    Target = externalTarget ? ProviderIdentity(dest!) : new { config.Doris.Database, Endpoints =
+                        string.IsNullOrWhiteSpace(config.Doris.ClusterId) ?
+                            new[] { config.Doris.FeHttpEndpoints, config.Doris.DirectToBe ? config.Doris.BeHttpEndpoints : null } : null },
+                    Transforms = table.Transforms.Select(t => new { t.ProviderId, t.SemanticVersion, Options = Canonical(t.Options) }),
+                    MappingOverrides = canonicalOverrides
+                });
         }
         var id = string.IsNullOrWhiteSpace(table.PipelineId) ? table.Name : table.PipelineId.Trim();
         return new TablePlan(new PipelineIdentity(config.ProjectName, id, mapping, target, table.Name), sourceKey);
@@ -105,6 +147,22 @@ public sealed record TablePlan(PipelineIdentity Identity, string SourceKey)
     {
         connection.ProviderId, connection.InstanceId, connection.SemanticVersion, Options = Canonical(connection.Options, true)
     };
+
+    private sealed record CanonicalMappingOverride(string SourceColumn, string? TargetType, int? Precision, int? Scale,
+        bool Confirmed);
+
+    private static CanonicalMappingOverride[]? CanonicalMappingOverrides(IReadOnlyList<MappingOverride> overrides) =>
+        overrides.Count == 0
+            ? null
+            : overrides
+                .OrderBy(o => o.SourceColumn, StringComparer.Ordinal)
+                .ThenBy(o => o.TargetType, StringComparer.Ordinal)
+                .ThenBy(o => o.Precision)
+                .ThenBy(o => o.Scale)
+                .ThenBy(o => o.Confirmed)
+                .Select(o => new CanonicalMappingOverride(o.SourceColumn, o.TargetType, o.Precision, o.Scale,
+                    o.Confirmed))
+                .ToArray();
 
     private static object? Canonical(JsonElement node, bool connection = false) => node.ValueKind switch
     {

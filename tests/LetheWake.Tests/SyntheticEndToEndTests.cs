@@ -158,7 +158,7 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             var mlogTargetId = histOrderId + 1;
             await sourceDb.SimulateMlogUpdateAndDeleteAsync(updateId: histOrderId, deleteId: mlogTargetId);
 
-            var mlogReport = await engine.RunTableSyncAsync(config, mlogTable, SyncMode.Incremental, CancellationToken.None);
+            var mlogReport = await engine.RunTableSyncAsync(config with { Tables = [mlogTable] }, mlogTable, SyncMode.Incremental, CancellationToken.None);
             var mlogMs = sw.Elapsed.TotalMilliseconds;
             Assert.True(mlogReport.Succeeded, mlogReport.ErrorMessage);
             Assert.Equal("MLOG_UPDATED", dorisCluster.GetRow(histOrderId)!.Status);
@@ -876,7 +876,11 @@ public sealed class SyntheticEndToEndTests(ITestOutputHelper output)
             cmd.Parameters.AddWithValue("$st", newStatus);
             if (bumpUpdateTime)
             {
-                cmd.Parameters.AddWithValue("$ut", DateTime.Now.AddMinutes(1).ToString("yyyy-MM-dd HH:mm:ss"));
+                // The synthetic day includes rows as late as 00:29:59. During the
+                // first half hour, wall-clock time can precede the full-sync watermark.
+                await using var next = new SqliteCommand(
+                    "SELECT datetime(MAX(UPDATE_TIME), '+1 minute') FROM work_order", conn);
+                cmd.Parameters.AddWithValue("$ut", (string)(await next.ExecuteScalarAsync())!);
             }
 
             await cmd.ExecuteNonQueryAsync();

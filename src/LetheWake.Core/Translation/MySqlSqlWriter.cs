@@ -25,7 +25,13 @@ public static class MySqlSqlWriter
         }
 
         var qualifiedTable = FormatObject(table.SourceSchema, table.SourceTable);
-        var selectCols = string.Join(", ", table.Columns.Select(c => NameGuard.QuoteBacktick(c, "column")));
+        var selectCols = string.Join(", ", table.Columns.Select(c =>
+        {
+            var id = NameGuard.QuoteBacktick(c, "column");
+            var col = table.ResolvedSchema?.Columns.FirstOrDefault(x => x.Name.Equals(c, StringComparison.OrdinalIgnoreCase));
+            return col?.NativeType.Equals("time", StringComparison.OrdinalIgnoreCase) == true
+                ? $"CAST({id} AS CHAR) AS {id}" : id;
+        }));
 
         return split switch
         {

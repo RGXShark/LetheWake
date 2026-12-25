@@ -1,6 +1,7 @@
 import {
   $,
   api,
+  closeDrawer,
   confirmAction,
   esc,
   findNamed,
@@ -20,7 +21,7 @@ import {
 import { icon } from './visuals.js';
 import { openDatabases } from './database.js';
 import { renderWorkspace, workspaceAction } from './workspace.js';
-import { downstream, eligibleForBatch, inspectionIndex, needsFull, refreshRequested, routeFromHash, setupStep } from './model.js';
+import { createTableLoader, downstream, eligibleForBatch, inspectionIndex, needsFull, primarySync, refreshRequested, routeFromHash, setupStep } from './model.js';
 import { renderOverview, currentFocus, selectFocus } from './overview.js';
 import { renderList, renderDetails, running, filterBySource, setFilter } from './views.js';
 import { openTableEditor, openWideEditor } from './editors.js';
@@ -81,6 +82,8 @@ let inFlight;
 let poll;
 let configTime = 0;
 let initialOverview = true;
+const loadTables = createTableLoader(state, failedLoads,
+  () => api('/api/tables', { signal: AbortSignal.timeout(20000) }));
 
 function toolButton(id, action, symbol, label, body) {
   return `<button id="${id}" class="tool" data-panel="${action}" title="${label}" aria-label="${label}">${icon(symbol, 18)}${body}</button>`;
@@ -177,6 +180,15 @@ async function getSection(key, field, url) {
 
 let lastFullPoll = 0;
 
+async function refreshTablesFromRecovery() {
+  const applied = await loadTables();
+  if (!applied) return;
+  // Apply the newer evidence summary to the current route immediately, then let the normal
+  // refresh bring the independent sections in sync. Older in-flight polls were invalidated.
+  render(true);
+  refresh(true).catch(showError);
+}
+
 async function fetchSections(force) {
   // Read the terminal task snapshot before its dependent history, never in the opposite order.
   const previous = state.tasks;
@@ -188,7 +200,7 @@ async function fetchSections(force) {
   if (!force && watching() && !finished && Date.now() - lastFullPoll < 4500) return 'tasks';
   lastFullPoll = Date.now();
   const reads = [
-    getSection('table', 'tables', '/api/tables'),
+    loadTables(),
     getSection('wide', 'wideTables', '/api/wide-tables'),
   ];
   if (!state.overview || !initialOverview) {
@@ -264,6 +276,9 @@ function navigate(page, name, tab) {
 function onRoute() {
   const previous = state.route;
   state.route = routeFromHash(location.hash);
+  // A preflight carry is valid for exactly the table it was captured for, never across views.
+  if (state.w3Carry && (state.route.page !== 'table' || !same(state.route.name, state.w3Carry.context?.tableName)))
+    state.w3Carry = null;
   if (previous.name !== state.route.name || previous.page !== state.route.page) {
     window.scrollTo({ top: 0 });
     resetViewStatus();
@@ -414,6 +429,76 @@ function showOutputs(row) {
     .insertAdjacentHTML('afterend', `<div class="output-links inline">${items.join('')}</div>`);
 }
 
+const preflightRunActions = new Set(['sync-full', 'sync-inc', 'inspect-readonly', 'inspect-heal']);
+
+function sameProject(context) {
+  const project = state.overview?.projectName || state.config?.projectName || '';
+  return !context?.projectName || !project || same(project, context.projectName);
+}
+
+function preflightStillCurrent(context, tableName) {
+  return sameProject(context) && state.route.page === 'table' && same(state.route.name, tableName);
+}
+
+function preflightJumpTarget(name) {
+  return state.route.page === 'table' && same(state.route.name, name) ? state.route.tab : null;
+}
+
+// The W3 preflight drawer is optional. Its callback keeps the frozen preflight context
+// (project, table, pipeline, config/catalog versions) so a jump never silently applies
+// it to another project or table, and never discards a draft already open in the tab.
+async function openPreflight(row) {
+  const module = await import('./preflight.js').catch(() => null);
+  if (!module || typeof module.openPreflightDrawer !== 'function')
+    return toast(tr('preflightUnavailable'), 'info');
+  const tableName = row.name;
+  const jump = (target, context) => {
+    if (!preflightStillCurrent(context, tableName)) return;
+    closeDrawer();
+    if (target === 'connection') {
+      // Keep the already mounted detail tab underneath: only the drawer is replaced.
+      if (v2()) openConfig();
+      else openDatabases();
+      return;
+    }
+    if (target === 'table-editor') {
+      const table = findNamed(state.tables, tableName);
+      if (table) openTableEditor(table);
+      return;
+    }
+    if (target === 'mapping' || target === 'recovery') {
+      // Never remount a live feature tab (that would discard its draft). A jump from
+      // another tab carries the frozen context into the newly mounted panel only.
+      if (preflightJumpTarget(tableName) === target) return;
+      state.w3Carry = { context, createdAt: Date.now() };
+      navigate('table', tableName, target);
+      return;
+    }
+    if (target === 'create-target') {
+      state.w3Carry = null;
+      toast(tr('preflightCreateHint'), 'info');
+      navigate('table', tableName, 'schema');
+    }
+  };
+  return module.openPreflightDrawer({
+    tableName,
+    operation: primarySync(row),
+    configVersion: state.overview?.configVersion,
+    catalogVersion: state.catalog?.catalogVersion,
+    onJump: (event) => jump(event?.target, event?.context),
+    onCreateTarget: (event) => jump('create-target', event?.context),
+    onRunConfirmed: (event) => {
+      const target = event?.target;
+      const context = event?.context;
+      if (!preflightStillCurrent(context, tableName)) return;
+      closeDrawer();
+      if (!preflightRunActions.has(target)) return toast(tr('preflightNoDirectRun'), 'info');
+      // Reuse the ordinary action path, including its confirmations, guards and disabled states.
+      return action(target).catch(showError);
+    },
+  });
+}
+
 async function action(id) {
   const { name, page } = state.route;
   const wide = page === 'wide';
@@ -444,6 +529,7 @@ async function action(id) {
     return;
   }
   if (!row) return;
+  if (id === 'preflight') return openPreflight(row);
   if (id === 'edit') return wide ? openWideEditor(row) : openTableEditor(row);
   if (id === 'overview') {
     selectFocus(name);
@@ -578,7 +664,19 @@ async function boot() {
     else refresh().catch(showError);
   });
   window.addEventListener('hashchange', onRoute);
-  window.addEventListener('refresh-request', () => refresh(true).catch(showError));
+  window.addEventListener('refresh-request', (event) => {
+    // recovery.js tags its post-recheck/execute events. Refresh /api/tables immediately with
+    // a new sequence so a late poll snapshot cannot overwrite the new evidence counts.
+    if (event.detail?.source === 'recovery') refreshTablesFromRecovery().catch(showError);
+    else refresh(true).catch(showError);
+  });
+  // W3-05's mapping panel asks for preflight by event so app.js remains the single owner
+  // of the drawer callbacks (onJump / onCreateTarget / onRunConfirmed).
+  window.addEventListener('open-w3-preflight', (event) => {
+    const table = findNamed(state.tables, event.detail?.tableName);
+    if (!table || state.route.page !== 'table' || !same(state.route.name, table.name)) return;
+    openPreflight(table).catch(showError);
+  });
   window.addEventListener('create-pipeline', event => openTableEditor(null, event.detail));
   window.addEventListener('pipeline-created', ({ detail: { name } }) => {
     refresh(true).then(() => {

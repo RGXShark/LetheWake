@@ -1,0 +1,90 @@
+.rep {
+  container-type: inline-size;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  padding-block: 22px;
+}
+.rep h3, .rep h4 { margin: 0; font-size: 16px; font-weight: 500; }
+.rep h3, .rep-name, .rep-buttons, .rep-id > div, .rep-error, .rep label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rep-head, .rep-options {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.rep-head { padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.rep-head > div, .rep-id { min-width: 0; }
+.rep-name { margin-top: 6px; gap: 2px 8px; }
+.rep code { font: 13px var(--mono); overflow-wrap: anywhere; user-select: all; }
+.rep-name code { color: var(--sub); }
+.rep-toggle { display: inline-flex; align-items: center; gap: 3px; color: inherit; background: none; border: 0; padding: 3px 0; cursor: pointer; }
+.rep-toggle:hover { text-decoration: underline; }
+.rep-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.rep .rep-info { grid-column: 1/-1; background: var(--field); padding: 14px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; font-size: 13px; }
+.rep-info dt { color: var(--sub); }
+.rep-state { color: var(--ok); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+.rep-state::before { content: ''; inline-size: 6px; block-size: 6px; border-radius: 50%; background: currentColor; }
+.rep-state.old { color: var(--sub); }
+.rep-state.old::before { background: transparent; border: 1px solid currentColor; }
+.rep-live, .rep-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.2fr) minmax(0, 3fr) 100px;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--fine);
+  padding: 18px 0;
+}
+.rep-id time, .rep-metrics dt, .rep-options, .rep p { color: var(--sub); font-size: 13px; }
+.rep-id time { display: block; margin-top: 6px; }
+.rep-live { padding: 22px 0; }
+.rep ul, .rep dl, .rep dd { margin: 0; padding: 0; list-style: none; }
+.rep-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.rep-metrics dd { margin-top: 5px; font: 17px var(--num); overflow-wrap: anywhere; }
+.rep-live dd { font-size: 23px; }
+.rep-warn { color: var(--warn); font-size: 12px; }
+.rep-act { justify-self: end; }
+.rep-start { padding: 32px 0; border-bottom: 1px solid var(--fine); }
+.rep-start p { margin: 7px 0 0; }
+.rep-options { padding: 14px 0; line-height: 1.6; }
+.rep-options summary { cursor: pointer; color: var(--ink); }
+.rep-options label { margin: 10px 0 4px; }
+.rep-versions { padding: 20px 0 12px; border-bottom: 1px solid var(--line); }
+.rep-notice, .rep-error { padding: 10px 0; border-bottom: 1px solid var(--fine); font-size: 13px; }
+.rep-notice { color: var(--ok); }
+.rep-error, .rep-empty-confirm { color: var(--signal); }
+.rep-empty-confirm { grid-column: 1/-1; font-size: 13px; }
+.rep input[type=checkbox] { margin: 0; accent-color: var(--ink); }
+@container (max-width: 820px) {
+  .rep-row, .rep-live { grid-template-columns: 1fr auto; }
+  .rep-metrics { grid-column: 1/-1; grid-row: 2; }
+  .rep-act { grid-column: 2; grid-row: 1; }
+  .rep-head > div, .rep-options > span { width: 100%; }
+}
+@container (max-width: 460px) {
+  .rep-metrics { grid-template-columns: repeat(2, 1fr); }
+  .rep-live dd { font-size: 19px; }
+  .rep-buttons .btn { flex: 1 0 auto; }
+  .rep-start { padding: 20px 0; }
+  .rep-name .btn { padding-inline: 0; }
+}
+
+.audit-view > p { margin: 8px 0; line-height: 1.6; }
+.audit-view .rep-head { margin-bottom: 16px; align-items: center; }
+.audit-view summary { cursor: pointer; padding: 10px 0; }
+.audit-view .rep-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); align-items: end; }
+.audit-view .rep-options :is(select, input[type=number]) { width: 100%; min-width: 0; }
+.audit-view .rep-metrics { margin: 12px 0 18px; padding: 18px 0; border-block: 1px solid var(--line); }
+.audit-view .rep-buttons { margin-top: 18px; }
+.audit-view button[aria-pressed=true] { background: var(--ink); color: var(--field); }
+.audit-view table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 12px; }
+.audit-view :is(th, td) { padding: 12px 4px; text-align: left; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.audit-view th { color: var(--sub); font-weight: 400; }
+@container (min-width: 680px) {
+  .audit-view .rep-metrics { grid-template-columns: repeat(5, 1fr); }
+}

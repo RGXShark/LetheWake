@@ -36,7 +36,8 @@ export function explainFailure(detail) {
   // A batch error can contain one "pipeline: code: context" entry per failed pipeline.
   return detail.split(' | ').map(part => {
     for (const token of part.split(':').slice(0, 2)) {
-      const hint = state.messages['error.' + token.trim()];
+      const name = token.trim();
+      const hint = state.messages['error.' + name] || state.messages['preflight.code.' + name];
       if (hint) return `${hint} ${part}`;
     }
     return part;
@@ -73,7 +74,13 @@ export async function api(url, options = {}) {
   } catch {
     throw new Error(`HTTP ${response.status} · ${url.split('?')[0]}`);
   }
-  if (!response.ok) throw new Error(data?.error || data?.message || data?.title || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data?.error || data?.message || data?.title || `HTTP ${response.status}`);
+    error.data = data;
+    // Recovery callers need the HTTP status to tell a 409 conflict from a 503 store outage.
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 

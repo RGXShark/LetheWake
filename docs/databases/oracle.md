@@ -2,6 +2,14 @@
 
 [LetheWake](../../README.md) · [简体中文](oracle.zh-CN.md)
 
+## Reading a standby or sharing a materialized view log
+
+Run preflight using the actual sync account. Check the database role, open mode and apply lag separately. A physical standby's clock and apply lag do not prove which business timestamps are safely visible. The built-in Oracle connector therefore blocks automatic timestamp advancement on a physical standby, including a full sync that would initialize that checkpoint. A longer lookback alone cannot establish a safe boundary. Retain the previous checkpoint and reconcile after a role change.
+
+If the existing log has `SEQUENCE = NO`, keep it intact. Do not enable cleanup or use another report's refresh position. Check a stable unique key first. A timestamp candidate needs confirmed precision, coverage of every modification and a verified visibility boundary. Physical deletes require separate reconciliation. For a snapshot comparison, use an isolated empty target and check deleted keys as well as counts. Repeated upserts into a populated table can leave deleted rows behind.
+
+Resolve outstanding batches before changing strategies. Record the old checkpoint, plan the backfill and validate the new target before switching readers. The [isolated swap experiment](../../tests/Integration/README.md#w4) does not enable automatic replacement.
+
 Ask your DBA for the service name, listener address and port, schema and table names. Confirm connectivity from the host running LetheWake. The following grants assume an existing dedicated account `MES_RO`. Have an authorized DBA substitute the actual names and run them in the correct PDB.
 
 ```sql

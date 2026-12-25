@@ -144,7 +144,42 @@ LetheWake 可重命名列、转换类型、映射值和过滤行。多表关联�
 
 每种新数据库都要分别验证读取、写入、故障恢复和对账能力，验证通过后再加入支持列表。
 
+## 预检、映射、恢复核查与运行诊断（W3）
+
+W3 控制台新增四条“先读后写”的运维路径，均为本地离线操作；预检与预览只读，不授权后续危险动作。
+
+- **主动预检**：运行前在管道操作菜单点击 Preflight，或执行 `lethewake preflight --config <路径> --table <表名> --op full --json`。报告按阻断/提醒/可执行/未知分组，给出机器码、受影响列、下一步与追踪 ID（CLI 退出码 0 可继续、1 阻断、2 参数错误、130 已取消）。预检不产生源端读取、目标 PUT、DDL、确认、刷新或水位写入；之后的真实执行会重新核对权限、结构、配置。缺表时的建表是另一次有时效的独立确认。
+- **字段类型映射**：Mapping 页签列出每列的原始类型、精度/标度、允许的目标类型、风险与原因；未确认或有损的决定不进入 DDL。显式确认保存到管道的 `MappingOverrides`（CLI：`lethewake mapping inspect|preview|apply --config <路径> --table <表名> [--override <列=类型[:理由]>] [--reset <列>] [--confirm] [--json]`），重启后同一决定继续驱动 DDL、全量/增量编码和核对。不接受任意 SQL。
+- **未结批次受控恢复**：Recovery 页按已核验/待核查/未知/冲突/失败分类（已核验不再误计入待处理），稳定翻页，按完整标签查看详情。重新核查只追加只读证据，预览不等于执行；确认已核验批次的本地安全动作需要服务端一次消费、有时限的审批令牌，在原锁下重新校验并写入 SQLite 审计（`lethewake recovery list|detail|recheck|preview|audit --config <路径> …`）。未知批次绝不重发、推进、刷新或替换。
+- **运行诊断**：任务详情关联运行级摘要，包含阶段耗时分位（P50/P95/P99、样本量与时间范围）、吞吐、字节、批次数、重试与钉住的首错；未采集阶段显示“未采集”而不是 0。抽屉先预览脱敏、有界、带版本的报告，再导出（`lethewake diagnostics summary|export --config <路径> [--preview] [--out <路径>]`）。凭据、Authorization 头、URL 令牌、连接串、原始 SQL/响应、业务行和本机绝对路径不会进入导出；诊断采集或导出失败不改变同步结果，也不掩盖首错。
+
+  默认不跨进程留存：不带 `--input` 的 `diagnostics` 命令只读取当前 CLI 进程内存。如需在独立进程查看刚完成的同步或巡检，请在源命令显式留存脱敏报告，再用 `--input` 读取该文件（支持含中文与空格的路径）：
+
+  ```powershell
+  # 1) 运行摘要收尾后写入一次；不传 --diagnostics-out 时不会创建任何报告文件。
+  lethewake sync-full --config <路径> --table orders --diagnostics-out "报告 目录/订单 诊断.json"
+  lethewake sync-inc  --config <路径> --diagnostics-out "报告 目录/增量 诊断.json"
+  lethewake inspect   --config <路径> --table orders --diagnostics-out "报告 目录/巡检 诊断.json"
+
+  # 2) 从另一个 CLI 进程读取；projectName 必须与当前配置严格相等（Ordinal）。
+  lethewake diagnostics summary --config <路径> --input "报告 目录/订单 诊断.json" --table orders --limit 20 --json
+
+  # 3) 预览只把脱敏 JSON 打印到 stdout，绝不写任何文件。
+  lethewake diagnostics export --config <路径> --input "报告 目录/订单 诊断.json" --preview --json
+
+  # 4) 原子导出为新报告；目标已存在时绝不覆盖。
+  lethewake diagnostics export --config <路径> --input "报告 目录/订单 诊断.json" --out "报告 目录/导出 诊断.json" --json
+  ```
+
+  `--diagnostics-out <路径>` 是 `sync-full`、`sync-inc`、`inspect` 的可选参数：在运行摘要收尾后执行，成功的退出码 `0` 与可控失败的退出码 `1` 都会尝试留存，且只持久化脱敏导出成功返回的字节；不带该参数时行为与以往一致，不留存任何文件。写入先刷入同目录唯一临时文件 `<文件名>.<guid>.tmp`，再以不覆盖方式原子移动；目标已存在（`diagnostics_file_exists`）、目录不可写或路径非法（`diagnostics_write_failed`）、导出失败（`diagnostics_export_failed`）只向 stderr 输出独立告警并写入日志，绝不改变主命令退出码（取消仍返回 `130`）。`--diagnostics-out` 缺路径值、值为空白或以 `--` 开头时，在运行前报参错并返回 `2`。
+
+  `--input <路径>` 按不可信输入处理：读取前检查是否为可读普通文件、大小是否在 `--max-bytes` 内且不超过 8 MiB 硬上限，JSON 根是否为对象、`schemaVersion` 是否为 1、`projectName` 是否非空且与当前配置项目按 Ordinal 严格相等（否则报 `diagnostics_project_mismatch`，严防跨项目读取）、`runs` 是否为对象数组。随后整棵树再次经过脱敏边界，再按不区分大小写的 `--table` 筛选，并按 `--max-runs`、`--max-events`、`--max-bytes`、`--timeout-ms` 有界裁剪且重新计算计数。缺失、不可读、损坏、版本不符、超限或跨项目输入会在 stderr 输出带机器码的本地化错误并返回退出码 `2`；超时返回 `1`。`--preview` 仅打印到 stdout，绝不写文件；`--out` 使用同一原子非覆盖写入器，目标已存在或不可写时返回 `1` 并清理本次临时文件，绝不损坏已有文件。未传 `--input` 时，JSON 新增 `source: "process_memory"` 与本地化 `hint`，文本模式明确提示当前命令只读取本进程内存（默认不跨进程留存），并给出在同步时加 `--diagnostics-out <path>`、再在此传入 `--input <path>` 的跨进程用法。
+
 <a name="docs"></a>
+
+## 核对写入结果
+
+在管道详情的对账页查看缺失行、多余行和字段差异。写入成功只能说明本批写入的结果。如何确认整表、设置周期和保护目标数据，见[数据核验指南](docs/databases/verification.zh-CN.md)。
 
 ## 文档索引
 
@@ -159,6 +194,8 @@ LetheWake 可重命名列、转换类型、映射值和过滤行。多表关联�
 <a name="oracle-mlog"></a>
 
 Oracle 变更日志与物理删除见 [OracleMlog](docs/databases/oracle.zh-CN.md#oracle-mlog)。
+
+只读备库、无序号共享日志或历史批次无法确认时，可从「同步管道 → 独立副本」或 CLI [构建和发布独立副本](docs/databases/replica.zh-CN.md)。刷新会扫描整张源表，传输变化行及删除标记，确认后才切换独立读取视图。
 
 ## 许可证
 

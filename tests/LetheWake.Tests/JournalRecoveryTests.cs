@@ -23,6 +23,7 @@ public sealed class JournalRecoveryTests : IDisposable
     {
         _config = CreateConfig(Path.Combine(_directory.FullName, "state.db"));
         _table = _config.Tables.Single() with { Initialization = InitializationMode.FromTime, InitialTime = DateTimeOffset.UnixEpoch };
+        _config = _config with { Tables = [_table] };
         _id = TablePlan.Create(_config, _table).Identity;
         _store = new SqliteStateStore(_config.StateDbPath);
     }

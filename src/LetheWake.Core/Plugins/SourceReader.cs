@@ -18,6 +18,8 @@ internal sealed class SourceReader : IAsyncDisposable
     public bool External => _session is not null;
     public bool HasBoundary => External || _legacy is ISourceBoundary;
     public bool CanAcknowledge => _legacy is not null || Provider.Descriptor.Has("acknowledge") && _session is ISourceAcknowledgement;
+    /// <summary>True only when the source adapter implements the optional E capability probe.</summary>
+    public bool HasCapabilityProbe => _legacy is ISourceCapabilityProbe;
     public string? Through { get; private set; }
 
     public SourceReader(LetheWakeConfig config, TableSyncConfig table, IConnectorRegistry registry)
@@ -60,6 +62,20 @@ internal sealed class SourceReader : IAsyncDisposable
         foreach (var c in reported.Columns) NameGuard.ValidateIdentifier(c.Name, "column");
         _schema = reported with { Fingerprint = SchemaFingerprint.Compute(reported.SchemaName, reported.TableName, reported.Columns) };
         return _schema;
+    }
+
+    /// <summary>
+    /// E → C2 source facts. A source without the optional probe yields the conservative Unknown facts:
+    /// no safe boundary, no sequence proof, cleanup not allowed.
+    /// </summary>
+    public async Task<SourceCapabilityFacts> ProbeCapabilityFactsAsync(TableSyncConfig table, CancellationToken ct)
+    {
+        if (_legacy is ISourceCapabilityProbe probe && _connection is not null)
+        {
+            return await probe.ProbeCapabilityFactsAsync(_connection, table, ct);
+        }
+
+        return SourceCapabilityFacts.Unknown;
     }
 
     public async Task<SyncWatermark> CaptureAsync(TableSyncConfig table, CancellationToken ct)

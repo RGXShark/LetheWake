@@ -99,7 +99,7 @@ public sealed class SyncEngineServiceTests
             var config = CreateConfig(dbPath);
             var tableWithoutCols = config.Tables[0] with { Columns = [], PrimaryKeys = [] };
 
-            var report = await engine.RunTableSyncAsync(config, tableWithoutCols, SyncMode.Full, CancellationToken.None);
+            var report = await engine.RunTableSyncAsync(config with { Tables = [tableWithoutCols] }, tableWithoutCols, SyncMode.Full, CancellationToken.None);
 
             Assert.True(report.Succeeded);
             Assert.Equal(1, source.DescribeCount);
@@ -158,6 +158,7 @@ public sealed class SyncEngineServiceTests
             var engine = new SyncEngineService([source], sink, store);
             var config = CreateConfig(dbPath);
             var pinnedTable = config.Tables[0] with { ExpectedSchemaFingerprint = "different-fingerprint" };
+            config = config with { Tables = [pinnedTable] };
 
             var report = await engine.RunTableSyncAsync(config, pinnedTable, SyncMode.Full, CancellationToken.None);
 
